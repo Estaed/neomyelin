@@ -199,8 +199,22 @@ vault's own `.brain/config.json` (the config file from the first install was del
 temporary folder):
 
 ```
-py -3 install.py --vault "<vault path>" [--statusline]
+py -3 install.py --vault "<vault path>" [--statusline] [--scope project] [--no-skills] [--no-instructions]
 ```
+
+Repeat the choices of the first install, because releases up to 1.5.0 do not remember them and a
+run without them also installs at user level, so every hook would run twice. Check before running:
+
+- `--scope project` when the vault has its own hook file that runs `.brain/scripts/`
+  (`.claude/settings.json`, `.codex/hooks.json` or `.agents/hooks.json` inside the vault). It
+  already leaves skills and the user-level instruction files alone, so skip the two checks below.
+- `--no-skills` when no harness reads the vault's skills: neither `~/.claude/skills/limit` nor
+  `~/.codex/skills/limit` is a link into `<vault>/.brain/skills/`, and agy's
+  `~/.gemini/config/skills.json` does not name that folder.
+- `--no-instructions` when none of `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`,
+  `~/.gemini/GEMINI.md` holds the line `<!-- neomyelin-instructions:start -->`.
+
+If a check is unclear, ask the user what they chose at install.
 
 (`python3` in place of `py -3` on macOS and Linux). Then step 5.3 if the output names skills of
 the user's own, and step 6. Notes, receipts, the personality and every user line are kept; only
