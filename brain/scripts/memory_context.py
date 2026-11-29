@@ -6,7 +6,7 @@ config.py; the hook prints one JSON object whose `additionalContext` the harness
 the new session:
 
     [Memory: Identity]      who the assistant is, for whom, in which language; the NeoMyelin version
-    [Memory: Update]        a newer NeoMyelin release, once a day until updated, also shown to the
+    [Memory: Update]        a newer NeoMyelin release, every session until updated, also shown to the
                             user as `systemMessage` (updates.py: the cache only; a due check runs
                             detached and never holds the session up)
     [Memory: Session]       the receipt `session` value the receipt reminder (receipt_gate.py) matches

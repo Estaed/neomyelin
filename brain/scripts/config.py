@@ -20,7 +20,10 @@ in the vault names each one there without a card in PROJECTS. Optional `everyday
 of skill names) replaces EVERYDAY_SKILLS: the skills whose names are everyday words, which never
 get the per-prompt `[Skill]` line. Optional `update_notice` (default true): false stops the
 background release check and the `[Memory: Update]` line (updates.py); so does the environment
-variable UPDATE_NOTICE_ENV set to `off`. `NEOMYELIN_CONFIG` points at another config file (tests).
+variable UPDATE_NOTICE_ENV set to `off`. `install` (INSTALL_KEY) is written by install.py: the
+choices of the install (scope, skills, instructions, statusline, and the Python the hooks run
+with), which a later run with no flags repeats. `NEOMYELIN_CONFIG` points at another config file
+(tests).
 """
 from __future__ import annotations
 
@@ -61,6 +64,11 @@ RELEASE_REPO = 'Estaed/neomyelin'
 # off/0/false/no. Off means no check and no line.
 UPDATE_NOTICE_KEY = 'update_notice'
 UPDATE_NOTICE_ENV = 'NEOMYELIN_UPDATE_NOTICE'
+# install.py's record of how this vault was installed: {"scope": "user"|"project", "skills": bool,
+# "instructions": bool, "statusline": bool, "python": "<absolute path>"}.
+INSTALL_KEY = 'install'
+INSTALL_SCOPES = ('user', 'project')
+INSTALL_SWITCHES = ('skills', 'instructions', 'statusline')
 
 
 class ConfigError(ValueError):
@@ -145,6 +153,19 @@ def validate(data: object) -> dict:
     if not isinstance(data.get(UPDATE_NOTICE_KEY, True), bool):
         raise ConfigError(f'"{UPDATE_NOTICE_KEY}" must be true or false')
     return dict(data)
+
+
+def check_install(choices: object) -> dict:
+    """The recorded install choices (INSTALL_KEY) if well formed, else ConfigError. Only install.py
+    reads them, so validate() leaves the key alone: a hand-made mistake in it never stops a hook."""
+    python = choices.get('python') if isinstance(choices, dict) else None
+    if (not isinstance(choices, dict) or choices.get('scope') not in INSTALL_SCOPES
+            or any(not isinstance(choices.get(name), bool) for name in INSTALL_SWITCHES)
+            or not isinstance(python, str) or not python.strip() or not Path(python).is_absolute()):
+        switches = ', '.join(f'"{name}"' for name in INSTALL_SWITCHES)
+        raise ConfigError(f'"{INSTALL_KEY}" must be an object with "scope" (user or project), '
+                          f'{switches} (true or false) and "python" (an absolute path)')
+    return dict(choices)
 
 
 def load(path: Path | None = None) -> dict:

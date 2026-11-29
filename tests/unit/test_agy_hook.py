@@ -47,7 +47,7 @@ class AgyHookTests(unittest.TestCase):
 
     def test_a_due_update_notice_reaches_the_user_through_the_model(self):
         """agy shows the user nothing itself, so the hook's systemMessage becomes a line the
-        model passes on; the next session the same day has none."""
+        model passes on; every new session hears it until the vault updates."""
         write(self.vault / '.brain' / updates.VERSION_FILE, '1.2.0\n')
         now = time.time()  # fresh and not due: no check process starts
         write(self.vault / '.brain' / '.state' / updates.CACHE, json.dumps({
@@ -63,7 +63,7 @@ class AgyHookTests(unittest.TestCase):
         start.assert_not_called()
         self.assertIn('[Memory: Update] NeoMyelin 1.2.1 is out', first)
         self.assertIn(f'\n\n[Memory: Notice] In your first reply, tell the user: {message}', first)
-        self.assertNotIn('[Memory: Notice]', second)
+        self.assertIn('[Memory: Notice]', second)
         self.assertIn('[Memory: Rules]', second)
 
     def test_later_invocations_and_bad_input_print_an_empty_object(self):

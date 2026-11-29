@@ -9,9 +9,12 @@ no project, so no project's record leaks into it (as the original brain does).
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -63,6 +66,16 @@ class ProjectCardsAcceptance(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        # A detached child of the session start can still hold a file on Windows for a moment;
+        # ignore_cleanup_errors alone left one temp folder behind per run (2026-11-29).
+        deadline = time.monotonic() + 30
+        while os.path.lexists(cls.tmp.name):
+            try:
+                shutil.rmtree(cls.tmp.name)
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.2)
         cls.tmp.cleanup()
 
     @classmethod

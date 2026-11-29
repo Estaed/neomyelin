@@ -117,7 +117,7 @@ class SkillHintTests(unittest.TestCase):
         skill = self.line('chef')
         with_hits = self.hook(f'{OTTER} Ask chef.').splitlines()
         self.assertEqual(with_hits[0], prompt_recall.HEADER)
-        self.assertIn('/knowledge/otter.md (', with_hits[1])
+        self.assertIn('/knowledge/otter.md — ', with_hits[1])
         self.assertEqual(with_hits[-1], skill)
         self.assertEqual(self.hook('quantum chromodynamics, ask chef', session='s2', cwd=''),
                          f'{prompt_recall.EMPTY}\n{skill}')
@@ -140,7 +140,7 @@ class SkillHintTests(unittest.TestCase):
     def test_an_unreadable_hub_costs_only_the_line(self):
         with mock.patch.object(skills_hub, 'hub_skills', side_effect=PermissionError('denied')):
             text = self.hook(f'{OTTER} Ask chef.')
-        self.assertIn('/knowledge/otter.md (', text)
+        self.assertIn('/knowledge/otter.md — ', text)
         self.assertNotIn('[Skill]', text)
         self.assertIn('skill hint: PermissionError: denied', (self.state / 'errors.log').read_text(encoding='utf-8'))
 

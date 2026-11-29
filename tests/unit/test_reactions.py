@@ -289,8 +289,9 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual([(item['quote'], item['day']) for item in kept], [('never rename my files', '2026-10-09')])
 
     def test_verification_keeps_at_most_max_reactions(self):
-        text = ' '.join(f'objection number {n:02d} here' for n in range(20))
-        found = reactions.verified([proposal(f'objection number {n:02d}') for n in range(20)],
+        over = reactions.MAX_REACTIONS + 5
+        text = ' '.join(f'objection number {n:02d} here' for n in range(over))
+        found = reactions.verified([proposal(f'objection number {n:02d}') for n in range(over)],
                                    [(local(2026, 10, 9, 10, 0).isoformat(), text)])
         self.assertEqual(len(found), reactions.MAX_REACTIONS)
 

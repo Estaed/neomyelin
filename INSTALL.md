@@ -192,41 +192,46 @@ this exact folder (not a folder above it, or Obsidian sees the vault as one of i
 
 ## Updating
 
-What changed since the user's version is in `CHANGELOG.md` (newest first); tell them in a few lines.
-
-Run step 3 with the new release, then step 5.2 without `--config`: the installer reuses the
-vault's own `.brain/config.json` (the config file from the first install was deleted with the
-temporary folder):
+From the vault, run (Windows; `python3` in place of `py -3` on macOS and Linux):
 
 ```
-py -3 install.py --vault "<vault path>" [--statusline] [--scope project] [--no-skills] [--no-instructions]
+py -3 .brain/scripts/update.py
 ```
 
-Repeat the choices of the first install, because releases up to 1.5.0 do not remember them and a
-run without them also installs at user level, so every hook would run twice. Check before running:
+It finds the latest release on GitHub, checks the download against the release's SHA-256 and
+every file in it before anything is unpacked, unpacks it in a temporary folder outside the vault
+and runs that release's installer with the choices the first install made (scope, skills,
+instructions, status line, the Python the hooks run with). Its output ends with what changed
+(the `CHANGELOG.md` sections since the user's version) and anything the user still has to do:
+tell them both in a few lines. When Codex is configured and its hook file changed, the output says
+to run `/hooks` in Codex once and approve NeoMyelin's hooks; until then Codex skips them without
+a word. `--check` only says whether a newer release is out; `--zip <neomyelin-vX.Y.Z.zip>` installs
+a downloaded release instead (its `.sha256` file beside it). A stop names its reason and changes
+nothing in the vault.
 
-- `--scope project` when the vault has its own hook file that runs `.brain/scripts/`
-  (`.claude/settings.json`, `.codex/hooks.json` or `.agents/hooks.json` inside the vault). It
-  already leaves skills and the user-level instruction files alone, so skip the two checks below.
-- `--no-skills` when no harness reads the vault's skills: neither `~/.claude/skills/limit` nor
-  `~/.codex/skills/limit` is a link into `<vault>/.brain/skills/`, and agy's
-  `~/.gemini/config/skills.json` does not name that folder.
-- `--no-instructions` when none of `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`,
-  `~/.gemini/GEMINI.md` holds the line `<!-- neomyelin-instructions:start -->`.
+**A vault on 1.5.0 or older** has no `update.py`. Update it once by hand: run step 3 with the new
+release, then from its folder `py -3 install.py --vault "<vault path>"` with no other flag. From
+1.6.0 on, the installer reads the first install's choices from the vault's files and records them;
+when the files cannot tell (for example skills off, or a harness installed after the first
+install), it writes nothing and names the flag to pass (`--skills` or `--no-skills`,
+`--instructions` or `--no-instructions`, `--scope user` or `--scope project`): ask the user what
+they chose, then run it again with that flag. Then step 5.3 if the output names skills of the
+user's own, and step 6.
 
-If a check is unclear, ask the user what they chose at install.
-
-(`python3` in place of `py -3` on macOS and Linux). Then step 5.3 if the output names skills of
-the user's own, and step 6. Notes, receipts, the personality and every user line are kept; only
-NeoMyelin's own files and entries change.
+Every later run repeats the recorded choices; a flag given on a run changes that choice and is
+recorded (`--skills`/`--no-skills`, `--instructions`/`--no-instructions`,
+`--statusline`/`--no-statusline`, `--scope`). Turning skills or instructions off takes back
+NeoMyelin's links and blocks. Notes, receipts, the personality and every user line are kept. A file
+an older release installed and the new one no longer ships is removed, unless the user changed it:
+then it is kept, named, and theirs. A step a release needs on the vault's data runs once.
 
 **How the user hears of a new release.** The installer records the release's version in
 `.brain/VERSION`. At most once a day a session start asks GitHub, in the background, for the
 latest NeoMyelin release and keeps only its version number and page; the session never waits for
 it. When that release is newer, a following session starts with a short notice naming it and the
-link to its release notes, once a day until the vault is updated: Claude Code and Codex show it
-themselves, under agy the assistant's first reply says it. Asked to update, the assistant follows
-this section. An install from a copy without a `VERSION`
+link to its release notes, at every session start until the vault is updated: Claude Code and
+Codex show it themselves, and the assistant's first reply says it in one sentence too (under agy
+only the reply does). Asked to update, the assistant runs `update.py` as above. An install from a copy without a `VERSION`
 file (a clone of the development repository) records no version and never shows the notice.
 
 To turn the notice off, add `"update_notice": false` to the vault's `.brain/config.json`, or set

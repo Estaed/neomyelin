@@ -43,7 +43,8 @@ MAX_MESSAGES = 80_000
 MAX_COMMITS = 70_000
 MAX_RECEIPTS = 70_000
 MAX_RECEIPT_BODY = 900
-MAX_REACTIONS = 8
+MAX_REACTIONS = 30  # each of unhandled and handled per run; what the model leaves out past the cap is
+                    # never scanned again (`last` moves on), so the cap sits well above a busy run
 OPT_OUT = ('[no-record]',)            # receipt_gate.OPT_OUT
 SKIPPED_PREFIXES = ('[Request interrupted',)
 HABIT_EVENT = '-neomyelin-habit'      # the nightly habit receipts are not a session's work

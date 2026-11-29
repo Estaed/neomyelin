@@ -157,16 +157,19 @@ the vault, and open the vault folder in [Obsidian](https://obsidian.md) (Open fo
 <details>
 <summary>Updating to a new release</summary>
 
-Run the install again from the new release, without `--config`: it reuses the vault's own
-`.brain/config.json`. What each release changed is in [CHANGELOG.md](CHANGELOG.md).
+Say "update" to your assistant, or run it yourself in the vault:
 
 ```sh
-python3 install.py --vault "/path/to/vault"        # macOS / Linux
-py -3 install.py --vault "C:\Notes\MyVault"        # Windows
+python3 .brain/scripts/update.py        # macOS / Linux
+py -3 .brain/scripts/update.py          # Windows
 ```
 
-It is idempotent: unchanged files are not rewritten, every settings file it changes is backed up
-first, and your notes, receipts, personality lines and own entries are never touched.
+It downloads the latest release, checks it against its SHA-256, and runs its installer with the
+choices your first install made, then shows what changed ([CHANGELOG.md](CHANGELOG.md)). Unchanged
+files are not rewritten, every settings file it changes is backed up first, a shipped file you
+edited is copied to `.brain/.backup/` first, and your notes, receipts, personality lines and own
+entries are never touched. A vault on 1.5.0 or older has no `update.py` yet: update it once by
+INSTALL.md's *Updating* section.
 
 </details>
 

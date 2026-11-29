@@ -95,9 +95,6 @@ class Base(unittest.TestCase):
         self.assertEqual(bool(line), bool(message), (line, message))
         return line
 
-    def markers(self) -> list[str]:
-        return sorted(path.name for path in (self.state / updates.NOTICES).iterdir())
-
     def checks_started(self) -> list[list[str]]:
         return [call.args[0] for call in self.popen.call_args_list if '--check' in call.args[0]]
 
@@ -122,9 +119,11 @@ class VersionTests(Base):
         line = self.notice()
         self.assertTrue(line.startswith('[Memory: Update] NeoMyelin 1.10.0 is out; this vault runs 1.9.9.'), line)
         self.assertIn(f'{updates.PAGE}v1.10.0', line)
-        self.assertIn(updates.GUIDE, line)
-        self.assertIn(f'install.py --vault "{self.vault}"', line)
-        self.assertNotIn('In your first reply', line)  # the user hears it from the harness, not the model
+        self.assertIn(updates.GUIDE, line)  # the fallback when update.py is missing
+        self.assertIn(updates.update_command(self.vault), line)
+        self.assertIn(f'{(self.vault / ".brain" / "scripts" / "update.py").as_posix()}"', line)
+        # The model says it too: users skip the harness's own line (2026-11-29).
+        self.assertIn('Open your first reply with one plain sentence', line)
         self.assertNotIn('\n', line)
 
     def test_the_user_message_names_both_versions_and_the_release_page(self):
@@ -143,27 +142,23 @@ class VersionTests(Base):
         self.assertEqual(self.checks_started(), [])
 
 
-class DailyTests(Base):
-    """Once per local day per vault, every day until the vault runs the latest version.
-    NOW is 08:00 UTC, so NOW and NOW + HOUR share a local date in every time zone."""
+class EverySessionTests(Base):
+    """At every session start, in every vault, until the vault runs the latest version."""
 
     def setUp(self):
         super().setUp()
         self.install('1.2.0')
         self.checked('1.2.1')
 
-    def test_once_a_day_until_updated(self):
-        self.assertIn('NeoMyelin 1.2.1 is out', self.notice())
-        self.assertEqual(self.notice(), '')
-        self.assertEqual(self.notice(now=NOW + HOUR), '')
-        self.assertIn('NeoMyelin 1.2.1 is out', self.notice(now=NOW + DAY))
-        self.assertEqual(self.notice(now=NOW + DAY + HOUR), '')
+    def test_every_session_until_updated(self):
+        for now in (NOW, NOW, NOW + HOUR, NOW + DAY):
+            self.assertIn('NeoMyelin 1.2.1 is out', self.notice(now=now))
         self.install('1.2.1')
         self.assertEqual(self.notice(now=NOW + 2 * DAY), '')
         self.install('1.3.0')
         self.assertEqual(self.notice(now=NOW + 3 * DAY), '')
 
-    def test_two_vaults_are_told_separately(self):
+    def test_two_vaults_are_each_told(self):
         self.assertIn('NeoMyelin 1.2.1 is out', self.notice())
         other, cfg = make_vault(Path(self.tmp.name) / 'other')
         write(other / '.brain' / updates.VERSION_FILE, '1.2.0\n')
@@ -171,27 +166,13 @@ class DailyTests(Base):
         line, message = updates.session_notice(cfg, now=NOW, start=False)
         self.assertIn('NeoMyelin 1.2.1 is out', line)
         self.assertTrue(message)
-        self.assertEqual(updates.session_notice(cfg, now=NOW, start=False), ('', ''))
-        self.assertEqual(self.notice(), '')
-
-    def test_a_notice_that_cannot_be_marked_is_not_shown(self):
-        write(self.state / updates.NOTICES, 'a file where the folder goes\n')
-        self.assertEqual(self.notice(), '')
-        self.assertEqual(self.notice(), '')
-        self.assertEqual(self.notice(now=NOW + DAY), '')
-
-    def test_a_new_days_marker_prunes_the_old_ones(self):
-        folder = self.state / updates.NOTICES
-        for name in ('1.2.1', '1.2.0.2020-01-01', '1.2.1.2020-01-02'):  # '1.2.1': v1.3.0's once-per-version marker
-            write(folder / name, '2020-01-01T00:00:00+00:00\n')
         self.assertIn('NeoMyelin 1.2.1 is out', self.notice())
-        today = self.markers()
-        self.assertEqual(len(today), 1, today)
-        self.assertTrue(today[0].startswith('1.2.1.'), today)
-        self.assertIn('NeoMyelin 1.2.1 is out', self.notice(now=NOW + DAY))
-        tomorrow = self.markers()
-        self.assertEqual(len(tomorrow), 1, tomorrow)
-        self.assertNotEqual(tomorrow, today)
+
+    def test_showing_it_writes_nothing(self):
+        before = sorted(path.name for path in self.state.iterdir())
+        self.notice()
+        self.notice()
+        self.assertEqual(sorted(path.name for path in self.state.iterdir()), before)
 
 
 class ScheduleTests(Base):
@@ -347,7 +328,6 @@ class OptOutTests(Base):
         self.cfg[config.UPDATE_NOTICE_KEY] = False
         self.assertEqual(self.notice(start=True), '')
         self.assertEqual(self.checks_started(), [])
-        self.assertFalse((self.state / updates.NOTICES).exists())
         self.cfg[config.UPDATE_NOTICE_KEY] = True
         self.assertIn('NeoMyelin 1.2.1 is out', self.notice(start=True))
 
@@ -403,7 +383,6 @@ class OddCacheTests(Base):
         (self.state / updates.CACHE).unlink()
         (self.state / updates.CACHE).mkdir()
         self.assertEqual(self.notice(), '')
-        self.assertFalse((self.state / updates.NOTICES).exists())
 
     def test_the_next_check_replaces_an_odd_cache(self):
         self.cache('{"schema": 1,')
@@ -524,9 +503,10 @@ class SessionStartTests(Base):
         self.assertEqual(hook['systemMessage'], updates.user_message('1.2.0', latest('1.2.1')))
         self.network.assert_not_called()
         self.assertEqual(len(self.checks_started()), 1)
-        again = self.hook()  # a second session the same day
-        self.assertNotIn('[Memory: Update]', again['hookSpecificOutput']['additionalContext'])
-        self.assertNotIn('systemMessage', again)
+        again = self.hook()  # a second session the same day hears it too, and starts no second check
+        self.assertIn('[Memory: Update]', again['hookSpecificOutput']['additionalContext'])
+        self.assertIn('systemMessage', again)
+        self.assertEqual(len(self.checks_started()), 1)
 
     def test_nothing_newer_means_no_system_message(self):
         self.install('1.2.1')

@@ -253,7 +253,7 @@ def _aliases(raw: str, field: str = 'aliases') -> list[str]:
 
 
 def symptom_lines(raw: str) -> list[str]:
-    """The note's `symptoms:` lines as recall reads them (doctor.py flags a note without any)."""
+    """The note's `symptoms:` lines as recall reads them."""
     return _aliases(raw, SYMPTOMS)
 
 
@@ -263,29 +263,6 @@ def symptom_pieces(symptoms: list[str]) -> list[str]:
     if not symptoms:
         return []
     return [SYMPTOM_CHUNK + ' / '.join(symptoms)] + [SYMPTOM_CHUNK + line for line in symptoms]
-
-
-# doctor.py flags a knowledge note written without a `symptoms:` line, but not one that was there
-# before this release first ran in the vault: a release cannot write those lines. Their names are
-# recorded here once, by the first index build (session start, the prompt hook's refresh, and the
-# nightly run before its knowledge audit, so before any note a session or the audit writes after
-# an update) or by doctor.py if it runs first (a fresh install's check).
-SYMPTOMS_BASELINE = Path('.brain') / '.state' / 'symptoms-baseline.json'
-
-
-def record_symptoms_baseline(vault: Path, today: str | None = None) -> bool:
-    """Write SYMPTOMS_BASELINE when the vault has none: the knowledge notes there now (on a fresh
-    vault, none) and today's date. True when it wrote; raises OSError when it cannot."""
-    path = vault / SYMPTOMS_BASELINE
-    if path.exists():
-        return False
-    notes = [note.name for note in sorted((vault / 'knowledge' / 'concepts').glob('*.md'))]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(f'.{os.getpid()}.tmp')
-    temporary.write_text(json.dumps({'recorded_at': today or time.strftime('%Y-%m-%d'), 'notes': notes},
-                                    ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
-    os.replace(temporary, path)
-    return True
 
 
 def _label(key: str, raw: str) -> str:
@@ -510,10 +487,6 @@ def build(engine: str, full: bool = False, log=lambda line: None) -> dict:
     moves mtime without a change and would re-embed the whole vault for nothing. `log` gets a
     progress line every 20 notes (a first embedding run can take minutes)."""
     vault = _vault()
-    try:
-        record_symptoms_baseline(vault)
-    except OSError:
-        pass  # doctor.py records it when it runs, and reports why it cannot
     index = {'engine': _engine_id(engine), 'docs': {}} if full else _load_index(engine)
     stored = index['docs']
     docs = documents(vault)

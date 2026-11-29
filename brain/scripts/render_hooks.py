@@ -254,8 +254,14 @@ def _forms(harness: str, hook: Hook) -> list[str]:
     return forms
 
 
+# Where a vault's path may start in a command or an instruction block: the start, or after a
+# space, a quote or Claude's `@` import. Unanchored, /mnt/backup/vault/.brain/... matched the vault
+# /vault, and install's cleanup then removed that other vault's hooks (data-loss review, 2026-11-29).
+PATH_START = r'''(?:^|(?<=[\s"'`@]))'''
+
+
 def _folder(vault: Path) -> str:
-    return re.escape((vault.as_posix().rstrip('/') + '/.brain/').casefold())
+    return PATH_START + re.escape((vault.as_posix().rstrip('/') + '/.brain/').casefold())
 
 
 @functools.lru_cache(maxsize=8)
@@ -369,12 +375,19 @@ def unregister(harness: str, settings: object, vault: Path) -> dict:
             result[key] = cleaned
         else:
             result.pop(key, None)
-    status = settings.get('statusLine')
-    script = (vault / '.brain' / 'scripts' / 'statusline.py').as_posix().casefold()
-    if (harness == 'claude' and isinstance(status, dict)
-            and script in str(status.get('command', '')).replace('\\', '/').casefold()):
+    if harness == 'claude' and runs_our_statusline(settings, vault):
         result.pop('statusLine')
     return result
+
+
+def runs_our_statusline(settings: object, vault: Path) -> bool:
+    """Claude settings whose status line runs this vault's statusline.py (path anchored)."""
+    status = settings.get('statusLine') if isinstance(settings, dict) else None
+    if not isinstance(status, dict):
+        return False
+    command = str(status.get('command', '')).replace('\\', '/').casefold()
+    script = (vault / '.brain' / 'scripts' / 'statusline.py').as_posix().casefold()
+    return re.search(PATH_START + re.escape(script) + r'''["']?(?:\s|$)''', command) is not None
 
 
 def _statusline(python: str, vault: Path) -> dict:

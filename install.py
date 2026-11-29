@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Install NeoMyelin into a vault folder: an empty one, or one that already holds notes.
 
-    python install.py --vault <dir> --config <your.json> [--home <dir>] [--scope user|project] [--adopt-skills]
+    python install.py --vault <dir> --config <your.json> [--home <dir>] [--scope user|project]
+                      [--skills|--no-skills] [--instructions|--no-instructions]
+                      [--statusline|--no-statusline] [--python <path>] [--adopt-skills]
+
+Updating is running a newer release's install.py with only --vault: it repeats this vault's
+recorded choices (Choices below), removes what the new release no longer ships, runs the data
+steps the new version needs, and writes .brain/VERSION last.
 
 --config holds who you are: user_name, assistant_name, language and harnesses (copy
 templates/config.example.json and put your own names in; the example names are refused). It is
@@ -16,10 +22,7 @@ so on each run, so no made-up name is ever injected into a session as fact.
    engine (engine/brain.py: receipts, tasks, the daily view) to <vault>/brain.py, only files whose
    bytes differ. In a skill's SKILL.md, `{script:<name>.py}` becomes the command that runs
    <vault>/.brain/scripts/<name>.py by absolute path with the platform's launcher, so the skill
-   runs from any working folder. The release's version (the VERSION file release.py puts in the
-   ZIP) goes to <vault>/.brain/VERSION, which the update notice (updates.py) compares with the
-   latest release; a copy without a valid VERSION (a dev checkout) records none and removes an
-   older record, so its vault never hears of updates.
+   runs from any working folder.
 4. Lays out the vault (`plan_layout`): config.FOLDERS, each with its note from templates/folders/;
    the companion files (COMPANION_FILES) in the companion folder and .brain/patterns.md, each
    only when absent, never overwritten; our block (the route table) between NeoMyelin's markers
@@ -33,7 +36,8 @@ so on each run, so no made-up name is ever injected into a session as fact.
    block between NeoMyelin's markers into the user-level instruction file of every harness in the
    config whose command is on PATH (render_instructions.FILES): Claude's block imports the file,
    Codex's and agy's are a copy of it. The rest of each file is kept. --no-instructions skips it,
-   and so does --scope project, which writes no user-level file.
+   and so does --scope project, which writes no user-level file; either takes this vault's block
+   back out (Choices below).
 7. Links every skill in the hub into the user skill folder of Claude Code and Codex when configured
    (skills_hub: a junction on Windows, a symlink elsewhere, a copy where neither can be made); a
    link elsewhere or a folder of the user's own under the same name is kept. agy reads the hub
@@ -42,24 +46,63 @@ so on each run, so no made-up name is ever injected into a session as fact.
    links in ~/.gemini/antigravity/skills/, a folder agy does not read, are removed. The report
    names the user's own skills; --adopt-skills moves them into the hub and links them back (backup
    in .brain/.backup/, origins in .brain/skills.json, uninstall.py puts them back). --no-skills and
-   --scope project leave the user-level skill folders and agy's skills.json alone.
+   --scope project link nothing there and take this vault's links and agy entry back (Choices
+   below); everything else in those folders and in agy's skills.json stays.
+8. Removes what the new release dropped: .brain/install-record.json (RECORD) holds every file
+   install wrote with the SHA-256 of the bytes it wrote (all of .brain/ it copies, rendered
+   SKILL.md files included, brain.py, the instruction copies and the hook shims; not the config,
+   the companion files, folder notes, patterns.md or the AGENTS.md block). A recorded file this
+   release no longer ships is removed while its bytes match the record, kept and named when the
+   user changed it (and no longer tracked). A dropped skill goes whole, with this vault's links
+   and copies of it in the harness skill folders, or, when the user changed or added a file in
+   it, stays whole with its links. A path that differs from a shipped one only by letter case
+   is the same file on a case-insensitive disk and is never removed. This runs after the hooks
+   are registered, so no live hook points at a removed script. A vault with no record removes
+   nothing; its record starts now.
+9. Runs the per-version data steps (brain/migrations/runner.py) the move from the recorded
+   version to this one needs, in version order, each once (recorded in RECORD). A failing step
+   stops the run and is retried by the next one.
+10. Writes the release's version (the VERSION file release.py puts in the ZIP) to
+   <vault>/.brain/VERSION last, after every other write, which the update notice (updates.py)
+   compares with the latest release: a run that fails anywhere leaves the old version, so a
+   half-done update never claims the new one. A copy without a valid VERSION (a dev checkout)
+   records none and removes an older record, so its vault never hears of updates.
+
+Choices: scope, skills, instructions, status line and the Python the hooks run with are recorded
+in .brain/config.json under "install"; a run without a flag repeats the recorded choice, a flag
+(each can be turned either way) wins and is recorded. The recorded Python is kept while it
+exists, so the hook files do not change because an update ran from another interpreter; when it
+is gone, this one is used and the report says so. A vault installed before choices were
+recorded gets them inferred from its own files (hooks naming its path, links into its hub, an
+instruction block naming it, a status line running its script); when they cannot tell, install
+writes nothing and names the flag to pass. A choice turned off takes back what this vault put
+there, nothing else: switching scope removes this vault's hooks from the other scope's files, so
+every hook runs once; skills off (or project scope) removes its skill links and copies and its
+entry in agy's skills.json, putting adopted skills back; instructions off (or project scope)
+removes its instruction blocks; --no-statusline removes its status line. Each file is backed up
+first.
 
 Idempotent: a second run with the same inputs writes nothing. A harness hook or instruction file
 is backed up before it is changed. --home replaces the user's home for every harness file (tests
 never touch the real one); --scope project writes the vault's own harness files. Everything is
-checked before the first write, so a bad input leaves the vault as it was.
+checked before the first write, so a bad input leaves the vault as it was. A failure after the
+first write prints what was done, then the reason on stderr, and exits 1.
 """
 from __future__ import annotations
 
 import argparse
+import codecs
 from dataclasses import dataclass, field
+import hashlib
+import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
 import sys
+import time
 
 sys.dont_write_bytecode = True  # importing brain/scripts must not leave caches in the repo
 ROOT = Path(__file__).resolve().parent
@@ -76,6 +119,28 @@ import render_instructions  # noqa: E402
 import skills_hub  # noqa: E402
 import updates  # noqa: E402
 
+
+def _load_runner():
+    """The per-version step runner of THIS copy (brain/migrations/runner.py): an update runs the
+    steps the new release ships."""
+    path = BRAIN / 'migrations' / 'runner.py'
+    spec = importlib.util.spec_from_file_location('neomyelin_migrations_runner', path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses resolve the module by name
+    spec.loader.exec_module(module)
+    return module
+
+
+migrations = _load_runner()
+
+# What a first install does when no flag says otherwise; `python` is the interpreter running it.
+DEFAULTS = {'scope': 'user', 'skills': True, 'instructions': True, 'statusline': False}
+FLAGS = {'scope': '--scope user or --scope project', 'skills': '--skills or --no-skills',
+         'instructions': '--instructions or --no-instructions',
+         'statusline': '--statusline or --no-statusline'}
+# In .brain/: the files install wrote with the SHA-256 of what it wrote, and the steps that ran.
+RECORD = 'install-record.json'
+
 # A first install without --config: wording that asserts nothing about who anyone is.
 NEUTRAL = {'user_name': 'the user', 'assistant_name': 'the assistant', 'language': "the user's language"}
 # The companion files: the session hook prints Rules, Core and Personality; the nightly jobs
@@ -84,6 +149,9 @@ COMPANION_FILES = ('Core.md', 'Rules.md', 'Personality.md', 'Evolution.md', 'Dec
 FOLDER_NOTE = 'index.md'
 BLOCK_START, BLOCK_END = '<!-- neomyelin:start -->', '<!-- neomyelin:end -->'
 EVIDENCE = 'patterns.md'  # in .brain/
+# Never removed through the record, whatever it says: the user's data and install's own state.
+UNTRACKED = {'.brain/config.json', f'.brain/{updates.VERSION_FILE}', f'.brain/{RECORD}',
+             f'.brain/{skills_hub.INDEX}', f'.brain/{EVIDENCE}'}
 
 
 def _check_engine(vault: Path) -> None:
@@ -128,24 +196,43 @@ def _check_brain_folder(vault: Path) -> None:
                      'folder, then run install.py again.')
 
 
-def _config(vault: Path, given: Path | None) -> dict:
+@dataclass
+class Installed:
+    """What the vault says about an earlier install, read before any write."""
+    exists: bool                 # .brain/config.json is there: not a first install
+    choices: dict | None = None  # the recorded "install" choices, when readable
+    note: str = ''               # why recorded choices could not be used
+
+
+def _config(vault: Path, given: Path | None) -> tuple[dict, Installed]:
+    """The config to write (without the install choices) and what the vault recorded before."""
     installed = vault / '.brain' / 'config.json'
+    stored = _load_json(installed) if installed.exists() else None
     if given is not None:
         source, data = str(given), _load_json(given)
-    elif installed.exists():
-        source, data = str(installed), _load_json(installed)
+    elif stored is not None:
+        source, data = str(installed), stored
     else:
         source, data = 'the neutral default', {**NEUTRAL, 'harnesses': list(config.HARNESSES)}
     if not isinstance(data, dict):
         raise ValueError(f'{source} must hold a JSON object')
+    # The choices are this vault's record; a --config file never sets them (flags do).
+    data = {key: value for key, value in data.items() if key != config.INSTALL_KEY}
     cfg = config.validate({**data, 'vault': str(vault)})
+    before = Installed(stored is not None)
+    recorded = stored.get(config.INSTALL_KEY) if isinstance(stored, dict) else None
+    if recorded is not None:
+        try:
+            before.choices = config.check_install(recorded)
+        except config.ConfigError as exc:
+            before.note = f'the recorded choices in {installed} are unreadable ({exc})'
     example = _load_json(TEMPLATES / 'config.example.json')
     if isinstance(example, dict) and (cfg['user_name'], cfg['assistant_name']) == (
             example.get('user_name'), example.get('assistant_name')):
         raise ValueError(f'{source} still has the example names from templates/config.example.json '
                          f'("{cfg["user_name"]}", "{cfg["assistant_name"]}"); put your own names in it '
                          'and pass it with --config. Nothing was written.')
-    return cfg
+    return cfg, before
 
 
 def release_version() -> tuple[str | None, str]:
@@ -334,17 +421,569 @@ def apply_layout(layout: Layout, vault: Path) -> list[str]:
     return report
 
 
-def install(vault: Path, given_config: Path | None, home: Path, scope: str,
-            statusline: bool = False, skills: bool = True, instructions: bool = True,
-            adopt: bool = False) -> list[str]:
+# ---------------------------------------------------------------------------------------------
+# Choices: how this vault was installed; a run without flags repeats them.
+
+SHIM_PYTHON = re.compile(r'^if exist "(.+)" goto run\r?$', re.MULTILINE)  # render_hooks' shim line
+PATH_START = render_hooks.PATH_START  # where this vault's path may start in a command or a block
+
+
+def _on(value: bool) -> str:
+    return 'on' if value else 'off'
+
+
+def describe(choices: dict) -> str:
+    return (f"scope {choices['scope']}, skills {_on(choices['skills'])}, instructions "
+            f"{_on(choices['instructions'])}, status line {_on(choices['statusline'])}")
+
+
+def _flag(key: str, value: object) -> str:
+    return f'--scope {value}' if key == 'scope' else f"--{'' if value else 'no-'}{key}"
+
+
+def _settings(path: Path) -> dict | None:
+    """A harness JSON file's data, for evidence only: None when absent or unreadable."""
+    try:
+        data, raw = render_hooks.read_settings(path)
+    except (OSError, ValueError):
+        return None
+    return data if raw is not None and isinstance(data, dict) else None
+
+
+def _ours_here(entry: object, vault: Path) -> bool:
+    """One of our hook entries for exactly this vault (render_hooks anchors the path)."""
+    return render_hooks._ours(entry, vault)
+
+
+def _unregister_here(harness: str, settings: object, vault: Path) -> dict:
+    """This vault's hook entries (and its status line) out of a parsed hook file, everything else as
+    it was (render_hooks.unregister, path anchored). Raises ValueError on a bad shape."""
+    return render_hooks.unregister(harness, settings, vault)
+
+
+def _our_handlers(harness: str, data: dict, vault: Path) -> list[dict]:
+    """This vault's hook entries in a parsed hook file (another vault's never count)."""
+    hooks = data.get(render_hooks.AGY_KEY if harness == 'agy' else 'hooks')
+    found = []
+    for groups in hooks.values() if isinstance(hooks, dict) else []:
+        for group in groups if isinstance(groups, list) else []:
+            if harness == 'agy':
+                handlers = [group]
+            else:
+                handlers = group.get('hooks') if isinstance(group, dict) else None
+            found += [entry for entry in handlers if _ours_here(entry, vault)] \
+                if isinstance(handlers, list) else []
+    return found
+
+
+def _hook_files(vault: Path, home: Path) -> tuple[dict[str, list[tuple[str, Path, dict]]], list[Path]]:
+    """scope -> (harness, path, data) of each hook file running this vault's hooks; every file looked at."""
+    found: dict[str, list[tuple[str, Path, dict]]] = {scope: [] for scope in render_hooks.SCOPES}
+    looked = []
+    for scope in render_hooks.SCOPES:
+        for harness in render_hooks.TARGETS:
+            try:
+                path = render_hooks.settings_path(harness, scope, home, vault)
+            except render_hooks.Unsupported:
+                continue
+            looked.append(path)
+            data = _settings(path)
+            if data is not None and _our_handlers(harness, data, vault):
+                found[scope].append((harness, path, data))
+    return found, looked
+
+
+def _runs_our_statusline(data: object, vault: Path) -> bool:
+    return render_hooks.runs_our_statusline(data, vault)
+
+
+def _status_files(vault: Path, home: Path) -> list[tuple[Path, dict]]:
+    """Claude settings (both scopes) whose status line runs this vault's statusline.py."""
+    found = []
+    for scope in render_hooks.SCOPES:
+        path = render_hooks.settings_path('claude', scope, home, vault)
+        data = _settings(path)
+        if data is not None and _runs_our_statusline(data, vault):
+            found.append((path, data))
+    return found
+
+
+def _python_of(command: str) -> str | None:
+    """The interpreter one of our hook commands runs: its first word, or the Python in its shim."""
+    command = command.strip()
+    if command.casefold().endswith('.cmd'):
+        try:
+            match = SHIM_PYTHON.search(Path(command).read_text(encoding='utf-8', errors='replace'))
+        except OSError:
+            return None
+        return match[1].replace('%%', '%') if match else None
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    # Claude's commands carry forward slashes; the interpreter as install recorded it (and wrote it
+    # into the shims) is the platform's own form, so a shim does not change for nothing.
+    return os.path.normpath(words[0]) if words else None
+
+
+def _skill_evidence(vault: Path, home: Path) -> tuple[str | None, list[Path]]:
+    """Where a harness reads this vault's skills: a link or copy into its hub, or agy's skills.json
+    naming the hub; the places looked at."""
+    looked = []
+    for root in skills_hub.skill_dirs(home).values():
+        looked.append(root)
+        if skills_hub.is_link(root) or not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir()):
+            what = skills_hub.kind(entry, vault)
+            if what in ('linked', 'copy'):
+                return f"{entry} is {'a link to' if what == 'linked' else 'a copy of'} this vault's skill", looked
+    index = skills_hub.agy_index(home)
+    looked.append(index)
+    data = _settings(index)
+    entries = data.get('entries') if data is not None else None
+    if isinstance(entries, list) and any(skills_hub._names_hub(entry, vault, home) for entry in entries):
+        return f"{index} names this vault's skills hub", looked
+    return None, looked
+
+
+def _instruction_file(harness: str, home: Path) -> Path:
+    return (config.agy_dir(home, config.agy_snap()) / 'GEMINI.md' if harness == 'agy'
+            else home / render_instructions.FILES[harness])
+
+
+def _block_names(text: str, vault: Path) -> bool:
+    """Our instruction block in `text` was written for this vault: it names `<vault>/.brain/`
+    (Claude's import line, each space escaped, or the copied text) with the path anchored, so a
+    vault nested in this one or ending with its path never counts."""
+    start = text.find(render_instructions.BLOCK_START)
+    end = text.find(render_instructions.BLOCK_END, start + 1) if start >= 0 else -1
+    if end < 0:
+        return False
+    block = text[start:end].replace('\\ ', ' ').replace('\\', '/').casefold()
+    return re.search(PATH_START + re.escape(f'{vault.as_posix()}/.brain/'.casefold()), block) is not None
+
+
+def _instruction_evidence(vault: Path, home: Path) -> tuple[str | None, list[Path]]:
+    """A user-level instruction file whose NeoMyelin block names this vault; the files looked at."""
+    looked = []
+    for harness in render_instructions.FILES:
+        path = _instruction_file(harness, home)
+        looked.append(path)
+        try:
+            text = path.read_text(encoding='utf-8-sig')
+        except (OSError, UnicodeError):
+            continue
+        if _block_names(text, vault):
+            return f"{path} holds this vault's instruction block", looked
+    return None, looked
+
+
+def plan_block_removal(vault: Path, home: Path) -> tuple[list[tuple[str, Path, bytes, bytes | None]], list[str]]:
+    """This vault's instruction block out of each user-level instruction file (instructions off, or
+    project scope): (harness, file, its bytes, the bytes left or None when nothing else is left),
+    and report lines for a file left alone. Another vault's block and the user's text stay.
+    Writes nothing."""
+    planned, notes = [], []
+    for harness in render_instructions.FILES:
+        path = _instruction_file(harness, home)
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        bom = codecs.BOM_UTF8 if raw.startswith(codecs.BOM_UTF8) else b''
+        try:
+            text = raw[len(bom):].decode('utf-8')
+        except UnicodeError:
+            continue  # install never writes into such a file, so it holds no block of ours
+        if not _block_names(text, vault):
+            continue
+        if skills_hub.is_link(path):
+            notes.append(f"  {harness} instructions: this vault's block left in {path}, it is a link "
+                         '(remove the block by hand)')
+            continue
+        try:
+            left = render_instructions.remove(text)
+        except ValueError as exc:
+            notes.append(f"  {harness} instructions: this vault's block left in {path}: {exc}")
+            continue
+        planned.append((harness, path, raw, bom + left.encode('utf-8') if left.strip() else None))
+    return planned, notes
+
+
+def _paths(paths: list[Path]) -> str:
+    return ', '.join(str(path) for path in paths)
+
+
+def infer_choices(vault: Path, home: Path, cfg: dict, given: dict) -> tuple[dict, dict, str | None]:
+    """The choices of a vault installed before they were recorded, from its own files only, for
+    every choice not given as a flag: (choices, evidence by choice, the Python its hooks ran with).
+    Raises ValueError, naming what was found and the flag to pass, when the files cannot tell."""
+    choices, evidence, problems = {}, {}, []
+    files, looked = _hook_files(vault, home)
+    scope = given.get('scope')
+    if scope is None:
+        user, project = (', '.join(str(path) for _, path, _ in files[name]) for name in render_hooks.SCOPES)
+        if user and project:
+            problems.append(f"both user-level hook files ({user}) and this vault's own ({project}) run "
+                            "this vault's hooks, so each hook runs twice; pass --scope user or --scope "
+                            "project (install then removes this vault's entries from the other files)")
+        elif user or project:
+            scope = 'user' if user else 'project'
+            evidence['scope'] = f"{user or project} runs this vault's hooks"
+        else:
+            problems.append(f"no hook file runs this vault's hooks (looked in {_paths(looked)}); "
+                            'pass --scope user or --scope project')
+    if scope is not None:
+        choices['scope'] = scope
+    on_path = [name for name in cfg['harnesses'] if shutil.which(render_hooks.CLIS[name])]
+    for key, find, what, absent in (
+            ('skills', _skill_evidence, 'skill folder', "no harness skill folder links or copies this "
+             "vault's skills and agy's skills.json does not name its hub"),
+            ('instructions', _instruction_evidence, 'instruction file', "no user-level instruction file "
+             "holds this vault's block")):
+        if key in given or scope is None:
+            continue
+        found, places = find(vault, home)
+        if scope == 'project':
+            # Project scope wrote no user-level file, so the files cannot say what the first install
+            # chose; recording what is there (usually nothing) means a later --scope user writes no
+            # skill or instruction file the user never asked for (fresh-eye review, 2026-11-29).
+            choices[key] = bool(found)
+            evidence[key] = found or (f"no user-level {what} holds this vault's (--scope project writes "
+                                      f"none), so recorded off; pass {FLAGS[key].split(' or ')[0]} to turn it on")
+            continue
+        if found:
+            choices[key], evidence[key] = True, found
+            continue
+        # 1.5.0 wrote no instruction block for a harness whose command was missing then.
+        later = (f"; {', '.join(f'`{render_hooks.CLIS[name]}`' for name in on_path)} "
+                 f"{'is' if len(on_path) == 1 else 'are'} on PATH now, so it may have been installed "
+                 'after NeoMyelin was' if on_path and key == 'instructions' else '')
+        problems.append(f'{absent} (looked in {_paths(places)}){later}; pass {FLAGS[key]}')
+    if 'statusline' not in given:
+        status = _status_files(vault, home)
+        choices['statusline'] = bool(status)
+        evidence['statusline'] = (f"{status[0][0]} runs this vault's statusline.py" if status
+                                  else "no Claude settings run this vault's statusline.py")
+    if problems:
+        raise ValueError('this vault was installed before NeoMyelin recorded its install choices, and '
+                         'its files cannot tell how: ' + '; '.join(problems) + '. Nothing was written.')
+    python = None
+    for harness, _path, data in [*files.get(scope or 'user', []), *files['user'], *files['project']]:
+        for entry in _our_handlers(harness, data, vault):
+            python = python or _python_of(str(entry.get('command', '')))
+    for _path, data in _status_files(vault, home):
+        python = python or _python_of(str(data['statusLine'].get('command', '')))
+    return choices, evidence, python
+
+
+def resolve_choices(vault: Path, home: Path, cfg: dict, before: Installed, given: dict,
+                    python_flag: Path | None) -> tuple[dict, list[str]]:
+    """The choices this run installs with (config.INSTALL_KEY's value) and their report lines.
+    Raises ValueError before any write."""
+    evidence, earlier_python = {}, None
+    if before.choices is not None:
+        base = {key: before.choices[key] for key in DEFAULTS}
+        earlier_python = before.choices['python']
+        origin = 'repeated from .brain/config.json'
+    elif not before.exists:
+        base, origin = dict(DEFAULTS), 'first install, recorded in .brain/config.json'
+    else:
+        base, evidence, earlier_python = infer_choices(vault, home, cfg, given)
+        base = {**DEFAULTS, **base}
+        origin = (f'{before.note}, so ' if before.note else '') + (
+            "inferred from this vault's files (installed before NeoMyelin recorded its choices) "
+            'and recorded in .brain/config.json')
+    choices = {**base, **given}
+    changed = [_flag(key, value) for key, value in given.items() if value != base[key]]
+    if changed and before.choices is not None:
+        origin += f"; {', '.join(changed)} given, recorded"
+    lines = [f'  choices: {describe(choices)} ({origin})']
+    lines += [f'    {key}: {why}' for key, why in evidence.items() if key not in given]
+    if python_flag is not None:
+        python = os.path.abspath(python_flag.expanduser())  # a venv's python is a link: not resolved
+        if not Path(python).is_file():
+            raise ValueError(f'--python {python_flag}: no such file; nothing was written')
+        lines.append(f'  python: hooks run with {python} (--python, recorded)')
+    elif earlier_python and Path(earlier_python).is_file():
+        python = earlier_python
+        if not skills_hub.same_path(Path(python), Path(sys.executable)):
+            lines.append(f'  python: hooks keep running with {python}, the one they were installed with '
+                         f'(this run is {sys.executable}; --python <path> changes it)')
+    else:
+        python = sys.executable
+        if earlier_python:
+            lines.append(f'  python: the Python the hooks ran with, {earlier_python}, is gone; they now '
+                         f'run with {python}')
+    choices['python'] = python
+    return choices, lines
+
+
+# ---------------------------------------------------------------------------------------------
+# The file record: what install wrote, so a later release can remove what it no longer ships.
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def record_path(vault: Path) -> Path:
+    return vault / '.brain' / RECORD
+
+
+def read_record(vault: Path) -> tuple[dict | None, str]:
+    """({"files": {vault-relative path: sha256}, "steps": [step id]}, '') or (None, why not)."""
+    path = record_path(vault)
+    try:
+        data = json.loads(path.read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        return None, ''
+    except (OSError, UnicodeError, ValueError) as exc:
+        return None, f'{path} is unreadable ({exc})'
+    files = data.get('files') if isinstance(data, dict) else None
+    steps = data.get('steps') if isinstance(data, dict) else None
+    if (not isinstance(files, dict) or not isinstance(steps, list)
+            or any(not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)
+                   for digest in files.values())
+            or any(not isinstance(step, str) for step in steps)):
+        return None, f'{path} does not hold a file record'
+    return {'files': dict(files), 'steps': list(steps)}, ''
+
+
+def _back_up_edits(vault: Path, record: dict | None, new: dict[str, bytes]) -> list[str]:
+    """Copy each shipped file the user changed since the last install (its bytes match neither
+    the record nor this release) into .brain/.backup/edited-<time>/ before it is replaced, and name
+    them. Without a record an edit cannot be told from an older release's file, so nothing is
+    copied (verifier, 2026-11-29: an edited limit.py was replaced without a word)."""
+    if not record:
+        return []
+    edited = []
+    for rel, data in new.items():
+        recorded = record['files'].get(rel)
+        try:
+            current = (vault / rel).read_bytes()
+        except OSError:
+            continue
+        if recorded and current != data and hashlib.sha256(current).hexdigest() != recorded:
+            edited.append((rel, current))
+    if not edited:
+        return []
+    folder = vault / '.brain' / '.backup' / f"edited-{time.strftime('%Y%m%d-%H%M%S')}"
+    for rel, current in edited:
+        target = folder / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(current)
+    return [f"  files you changed that this release replaces, copied first to {_relative(vault, folder)}/: "
+            + ', '.join(rel for rel, _ in edited)]
+
+
+def record_bytes(record: dict) -> bytes:
+    data = {'schema': 1, 'files': dict(sorted(record['files'].items())), 'steps': record['steps']}
+    return (json.dumps(data, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+
+
+def _relative(vault: Path, path: Path) -> str:
+    return path.relative_to(vault).as_posix()
+
+
+def _tracked(vault: Path, relative: str) -> Path | None:
+    """The file a record entry names, when it is one install writes: brain.py or a file in .brain/
+    outside the user's data and install's own state."""
+    pure = PurePosixPath(relative)
+    if (pure.is_absolute() or '..' in pure.parts or '\\' in relative or ':' in relative
+            or relative in UNTRACKED):
+        return None
+    if relative != 'brain.py' and not (len(pure.parts) > 1 and pure.parts[0] == '.brain'
+                                       and pure.parts[1] not in ('.backup', '.state')):
+        return None
+    path = vault / pure
+    try:
+        inside = path.resolve().is_relative_to((vault / '.brain').resolve()) or relative == 'brain.py'
+    except (OSError, RuntimeError):
+        return None
+    return path if inside else None
+
+
+def _prune(folder: Path, stop: Path) -> None:
+    """Remove folders a removal left empty, up to `stop` (kept); never a link."""
+    while folder != stop and stop in folder.parents and not skills_hub.is_link(folder):
+        try:
+            folder.rmdir()
+        except OSError:
+            return
+        folder = folder.parent
+
+
+def _drop_skill_copies(vault: Path, home: Path, names: set[str], old: dict[str, str]) -> tuple[list[str], set[str]]:
+    """This vault's links to and copies of skills the release dropped (their files are all gone from
+    the hub), in the harness skill folders: a link goes, a copy goes while it matches the record.
+    Report lines and the skills whose links could not all be removed."""
+    removed, kept, failed, unfinished = [], [], [], set()
+    for name in sorted(names):
+        prefix = f'.brain/skills/{name}/'
+        wanted = {relative[len(prefix):]: digest for relative, digest in old.items() if relative.startswith(prefix)}
+        for harness, root in skills_hub.skill_dirs(home).items():
+            entry = root / name
+            if skills_hub.is_link(root):
+                continue
+            what = skills_hub.kind(entry, vault)
+            try:
+                if what == 'linked':
+                    skills_hub.unlink(entry)
+                elif what == 'copy':
+                    copy = skills_hub.tree(entry)
+                    copy.pop(skills_hub.COPY_MARK, None)
+                    if {relative: _digest(data) for relative, data in copy.items()} != wanted:
+                        kept.append(f'{harness} {name} ({entry})')
+                        continue
+                    skills_hub.rmtree(entry)
+                else:
+                    continue
+                removed.append(f'{harness} {name}')
+            except (OSError, ValueError) as exc:
+                failed.append(f'{harness} {name}: {exc}')
+                unfinished.add(name)
+    report = []
+    if removed:
+        report.append(f"  dropped skills' links and copies removed: {', '.join(removed)}")
+    if kept:
+        report.append(f"  dropped skills' copies kept, you changed them: {', '.join(kept)}")
+    if failed:
+        report.append(f"  skills not linked: dropped skills' links could not be removed (the next run tries "
+                      f"again): {'; '.join(failed)}")
+    return report, unfinished
+
+
+def _skill_of(relative: str) -> str | None:
+    parts = PurePosixPath(relative).parts
+    return parts[2] if parts[:2] == ('.brain', 'skills') and len(parts) > 3 else None
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _check_dropped(vault: Path, relative: str, digest: str) -> tuple[str, Path | None]:
+    """('remove', path), ('gone', None), ('edited', path) or ('refused: <why>', None)."""
+    path = _tracked(vault, relative)
+    if path is None:
+        return 'refused: not a file install writes', None
+    if not os.path.lexists(path):
+        return 'gone', None
+    if skills_hub.is_link(path) or not path.is_file():
+        return 'refused: a link or a folder now', None
+    return ('remove' if _digest(path.read_bytes()) == digest else 'edited'), path
+
+
+def remove_dropped(vault: Path, home: Path, old: dict[str, str], shipped: set[str]
+                   ) -> tuple[list[str], dict[str, str]]:
+    """Remove each recorded file this release does not ship while its bytes match the record; a
+    changed one is kept and named. A dropped skill goes whole or not at all: when the user changed
+    or added a file in it, the folder and its links stay (it is theirs now). Returns report lines
+    and the record entries to keep so the next run retries (a dropped skill whose links could not
+    all be removed)."""
+    # On a case-insensitive disk `Note.md` recorded and `note.md` shipped are one file: never removed.
+    folded = {relative.casefold(): relative for relative in shipped}
+    dropped = [relative for relative in sorted(set(old) - shipped)
+               if not (relative.casefold() in folded
+                       and _same_file(vault / relative, vault / folded[relative.casefold()]))]
+    shipped_skills = {_skill_of(relative) for relative in shipped} - {None}
+    plain, skills = [], {}
+    for relative in dropped:
+        name = _skill_of(relative)
+        if name is not None and name not in shipped_skills:
+            skills.setdefault(name, []).append(relative)
+        else:
+            plain.append(relative)
+    removed, edited, refused, kept_skills, gone_skills = [], [], [], [], set()
+    for relative in plain:
+        status, path = _check_dropped(vault, relative, old[relative])
+        if status == 'remove':
+            path.unlink()
+            removed.append(relative)
+            _prune(path.parent, vault / '.brain')
+        elif status == 'edited':
+            edited.append(relative)
+        elif status != 'gone':
+            refused.append(f"{relative} ({status.split(': ', 1)[1]})")
+    for name, relatives in sorted(skills.items()):
+        checked = {relative: _check_dropped(vault, relative, old[relative]) for relative in relatives}
+        folder = skills_hub.hub(vault) / name
+        recorded = {relative[len(f'.brain/skills/{name}/'):] for relative in relatives}
+        try:
+            extra = sorted(set(skills_hub.tree(folder)) - recorded) if folder.is_dir() else []
+        except (OSError, ValueError) as exc:
+            extra = [f'({exc})']
+        changed = [relative for relative, (status, _) in checked.items() if status != 'remove' and status != 'gone']
+        if changed or extra:
+            kept_skills.append(f"{name} ({', '.join([*changed, *extra])})")
+            continue
+        for relative, (status, path) in checked.items():
+            if status == 'remove':
+                path.unlink()
+                removed.append(relative)
+                _prune(path.parent, vault / '.brain')
+        if not os.path.lexists(folder):
+            gone_skills.add(name)
+    report = []
+    if removed:
+        report.append(f"  files this release no longer ships, removed: {', '.join(removed)}")
+    if edited:
+        report.append('  files this release no longer ships, kept because you changed them (they are '
+                      f"yours now, no longer tracked): {', '.join(edited)}")
+    if kept_skills:
+        report.append('  skills this release no longer ships, kept whole with their links because you '
+                      f"changed or added a file (yours now, no longer tracked): {'; '.join(kept_skills)}")
+    if refused:
+        report.append(f"  file record entries not acted on: {', '.join(refused)}")
+    lines, unfinished = _drop_skill_copies(vault, home, gone_skills, old)
+    retry = {relative: old[relative] for name in unfinished for relative in skills[name]}
+    return report + lines, retry
+
+
+def possible_files(vault: Path, cfg: dict) -> set[str]:
+    """Files this release writes only on some runs (an instruction copy per harness, a hook shim
+    per hook of a shimmed harness), on any machine: a run that skips one does not drop it."""
+    names = {_relative(vault, render_instructions.source_path(cfg, harness)) for harness in render_instructions.FILES}
+    names |= {f'.brain/hooks/{render_hooks.shim_name(harness, hook)}'
+              for harness in render_hooks.SHIMMED for hook in render_hooks.HOOKS[harness]}
+    return names
+
+
+# ---------------------------------------------------------------------------------------------
+
+class Unfinished(Exception):
+    """A failure after the first write: what was done so far, and why the run stopped."""
+
+    def __init__(self, report: list[str], reason: str):
+        super().__init__(reason)
+        self.report = report
+
+
+FAILED_LINES = ('  skills not linked:', '  skills not adopted:')  # skills_hub reports, not raises
+
+
+def install(vault: Path, given_config: Path | None, home: Path, given: dict | None = None,
+            python_flag: Path | None = None, adopt: bool = False) -> list[str]:
+    """Install or update; `given` holds the choices passed as flags (scope, skills, instructions,
+    statusline). Raises ValueError before the first write, Unfinished after it."""
+    given = dict(given or {})
     _check_brain_folder(vault)
     _check_engine(vault)
-    cfg = _config(vault, given_config)
+    cfg, before = _config(vault, given_config)
     companion = config.companion_dir(cfg)
     if companion is None:
         raise ValueError('several folders could be the companion folder; '
                          'pass --config with "companion_dir" set')
-    python = sys.executable
+    choices, choice_lines = resolve_choices(vault, home, cfg, before, given, python_flag)
+    scope, skills, instructions = choices['scope'], choices['skills'], choices['instructions']
+    statusline, python = choices['statusline'], choices['python']
+    if adopt and (not skills or scope == 'project'):
+        raise ValueError(f'--adopt-skills works on the user-level skill folders, and this vault installs '
+                         f'with {describe(choices)}; pass --scope user --skills with it. Nothing was written.')
+    cfg = {**cfg, config.INSTALL_KEY: choices}
     plans, skipped = [], []
     for name in cfg['harnesses']:
         cli = render_hooks.CLIS[name]
@@ -356,10 +995,40 @@ def install(vault: Path, given_config: Path | None, home: Path, scope: str,
                                            statusline=statusline and name == 'claude'))  # raises before any write
         except render_hooks.Unsupported as exc:
             skipped.append(f'  {name} hooks: skipped, {exc}')
+    # Every hook runs once: this vault's entries in the other scope's files go, and an explicit
+    # --no-statusline takes this vault's status line out of Claude's settings.
+    cleanups = []
+    other = 'project' if scope == 'user' else 'user'
+    for harness in render_hooks.TARGETS:
+        try:
+            path = render_hooks.settings_path(harness, other, home, vault)
+            if not path.is_file():
+                continue
+            current, raw = render_hooks.read_settings(path)
+            desired = _unregister_here(harness, current, vault)
+        except render_hooks.Unsupported:
+            continue
+        except ValueError as exc:
+            skipped.append(f"  {harness} hooks at {other} scope: not checked for this vault's entries ({exc})")
+            continue
+        if desired != current:
+            cleanups.append((path, desired, raw, f"  {harness} hooks: this vault's entries removed from "
+                                                 f'{path} (its hooks are at {scope} scope)'))
+    if given.get('statusline') is False:
+        claude = next((planned for planned in plans if planned.harness == 'claude'), None)
+        if claude is not None and _runs_our_statusline(claude.desired, vault):
+            claude.desired = {key: value for key, value in claude.desired.items() if key != 'statusLine'}
+            skipped.append('  Claude status line: removed (--no-statusline)')
+        elif claude is None:
+            path = render_hooks.settings_path('claude', scope, home, vault)
+            current = _settings(path)
+            if current is not None and _runs_our_statusline(current, vault):
+                cleanups.append((path, {key: value for key, value in current.items() if key != 'statusLine'},
+                                 path.read_bytes(), f'  Claude status line: removed from {path} (--no-statusline)'))
     layout = plan_layout(vault, cfg, companion)  # raises before any write
     targets, instructions_status = [], ''
     if not instructions:
-        instructions_status = '  instructions: skipped (--no-instructions)'
+        instructions_status = '  instructions: skipped (instructions off)'
     elif scope != 'user':
         instructions_status = '  instructions: skipped (--scope project writes no user-level file)'
     else:
@@ -370,50 +1039,127 @@ def install(vault: Path, given_config: Path | None, home: Path, scope: str,
             skipped.append(f"  instructions: skipped for {', '.join(absent)} (command not on PATH)")
     agy_skills = (skills_hub.plan_agy(vault, home)  # raises before any write
                   if skills and scope == 'user' and 'agy' in cfg['harnesses'] else None)
+    # A choice turned off takes back what this vault put at user level.
+    block_removals, block_notes = ([], []) if instructions and scope == 'user' else plan_block_removal(vault, home)
+    why_off = 'instructions off' if not instructions else '--scope project writes no user-level file'
     version, no_version = release_version()
+    old_version = updates.installed_version(vault)
+    record, record_note = read_record(vault)
+    due = migrations.pending(migrations.steps(BRAIN / 'migrations'),  # raises on a misnamed step
+                             updates.parse_version(old_version) or (0, 0, 0),
+                             updates.parse_version(version) if version else None,
+                             set(record['steps']) if record else set())
+    brain_files = _brain_files(vault)
 
     report = [f'NeoMyelin -> {vault}']
-    # The config goes first: it is what marks .brain/ as ours on the next run.
-    config_file = vault / '.brain' / 'config.json'
-    changed = _write_if_changed(config_file, config.dumps(cfg).encode('utf-8'))
-    report.append(f"  config: {'written' if changed else 'unchanged'} {config_file}")
-    if all(cfg[key] == value for key, value in NEUTRAL.items()):
-        report.append('  identity: not set, so the session hook says "the assistant" and "the user". '
-                      'Set yours: copy templates/config.example.json, put your names in, '
-                      'run install.py again with --config <that file>.')
-    written = [str(rel) for rel, data in _brain_files(vault).items()
-               if _write_if_changed(vault / '.brain' / rel, data)]
-    report.append(f'  brain: {len(written)} files written' + (f" ({', '.join(written)})" if written else ''))
-    report.append(_record_version(vault, version, no_version))
-    changed = _write_if_changed(vault / 'brain.py', ENGINE.read_bytes())
-    report.append(f"  engine: brain.py {'written' if changed else 'unchanged'} (receipts, tasks, daily view)")
-    report += apply_layout(layout, vault)
-    for planned in plans:
-        status, backup, shims = render_hooks.apply(planned)
-        report.append(f'  {planned.harness} hooks: {status} {planned.path}'
-                      + (f' (backup: {backup})' if backup else ''))
-        report += [f'    shim written: {path}' for path in shims]
-    report += render_instructions.apply(targets) + ([instructions_status] if instructions_status else [])
-    if skills and scope == 'project':
-        # Project scope exists for a machine whose user-level files belong to another brain;
-        # its skill folders are theirs too.
-        report.append('  skills: not linked (--scope project leaves user-level skill folders alone)')
-    elif skills:
-        if adopt:
-            report += skills_hub.adopt(vault, home, cfg['harnesses'])
-        report += skills_hub.link(vault, home, cfg['harnesses'])
-        if agy_skills is not None:
-            report += skills_hub.register_agy(agy_skills, vault)
-        if not adopt:
-            report += skills_hub.describe_own(vault, home, cfg['harnesses'])
-    else:
-        report.append('  skills: not linked (--no-skills)')
-    if statusline:
-        if any(plan.harness == 'claude' for plan in plans):
-            report.append('  Claude status line: enabled')
+    try:
+        # The config goes first: it is what marks .brain/ as ours on the next run, and it holds
+        # the choices a run without flags repeats.
+        config_file = vault / '.brain' / 'config.json'
+        changed = _write_if_changed(config_file, config.dumps(cfg).encode('utf-8'))
+        report.append(f"  config: {'written' if changed else 'unchanged'} {config_file}")
+        report += choice_lines
+        if all(cfg[key] == value for key, value in NEUTRAL.items()):
+            report.append('  identity: not set, so the session hook says "the assistant" and "the user". '
+                          'Set yours: copy templates/config.example.json, put your names in, '
+                          'run install.py again with --config <that file>.')
+        engine = ENGINE.read_bytes()
+        report += _back_up_edits(vault, record, {**{f'.brain/{rel.as_posix()}': data
+                                                     for rel, data in brain_files.items()},
+                                                  'brain.py': engine})
+        written = [str(rel) for rel, data in brain_files.items()
+                   if _write_if_changed(vault / '.brain' / rel, data)]
+        report.append(f'  brain: {len(written)} files written' + (f" ({', '.join(written)})" if written else ''))
+        changed = _write_if_changed(vault / 'brain.py', engine)
+        report.append(f"  engine: brain.py {'written' if changed else 'unchanged'} (receipts, tasks, daily view)")
+        tracked = {f'.brain/{rel.as_posix()}': data for rel, data in brain_files.items()}
+        tracked['brain.py'] = engine
+        tracked.update({_relative(vault, target.source): target.source_data for target in targets})
+        tracked.update({_relative(vault, path): data for planned in plans for path, data in planned.shims.items()})
+        report += apply_layout(layout, vault)
+        for planned in plans:
+            status, backup, shims = render_hooks.apply(planned)
+            report.append(f'  {planned.harness} hooks: {status} {planned.path}'
+                          + (f' (backup: {backup})' if backup else ''))
+            report += [f'    shim written: {path}' for path in shims]
+        for path, desired, raw, line in cleanups:
+            backup = render_hooks.write_settings(path, desired, raw)
+            report.append(line + (f' (backup: {backup})' if backup else ''))
+        report += render_instructions.apply(targets) + ([instructions_status] if instructions_status else [])
+        for harness, path, raw, data in block_removals:
+            backup = render_hooks._backup(path, raw)
+            if data is None:
+                path.unlink()
+                report.append(f"  {harness} instructions: {path} held only this vault's block, removed "
+                              f'({why_off}; backup: {backup})')
+            else:
+                render_hooks._replace(path, data)
+                report.append(f"  {harness} instructions: this vault's block removed from {path} "
+                              f'({why_off}; backup: {backup})')
+        report += block_notes
+        if not skills or scope == 'project':
+            # Project scope exists for a machine whose user-level files belong to another brain;
+            # its skill folders are theirs too. Only this vault's links, copies and agy entry go
+            # (an adopted skill goes back where it came from); everything else stays.
+            report.append('  skills: not linked (skills off)' if not skills else
+                          '  skills: not linked (--scope project leaves user-level skill folders alone)')
+            every = set(skills_hub.skill_dirs(home)) | set(skills_hub.old_dirs(home))
+            report += skills_hub.release(vault, home, every) + skills_hub.unregister_agy(vault, home)
         else:
-            report.append('  Claude status line: skipped (Claude is not in configured harnesses)')
-    return report + skipped
+            if adopt:
+                report += skills_hub.adopt(vault, home, cfg['harnesses'])
+            report += skills_hub.link(vault, home, cfg['harnesses'])
+            if agy_skills is not None:
+                report += skills_hub.register_agy(agy_skills, vault)
+            if not adopt:
+                report += skills_hub.describe_own(vault, home, cfg['harnesses'])
+        if statusline:
+            if any(plan.harness == 'claude' for plan in plans):
+                report.append('  Claude status line: enabled')
+            else:
+                report.append('  Claude status line: skipped (Claude is not in configured harnesses)')
+        report += skipped
+        retry: dict[str, str] = {}
+        if record is not None:  # after the hooks point at the new scripts; a dropped skill's links go with it
+            lines, retry = remove_dropped(vault, home, record['files'], set(tracked) | possible_files(vault, cfg))
+            report += lines
+
+        # The record of what this run installed: written before the steps, so a failing step
+        # leaves a record of the files that are in place.
+        steps_done = list(record['steps']) if record else []
+        files = {relative: _digest(data) for relative, data in tracked.items()}
+        possible = possible_files(vault, cfg)
+        for relative, digest in (record['files'] if record else {}).items():
+            if relative not in files and relative in possible and os.path.lexists(vault / relative):
+                files[relative] = digest  # written on an earlier run, skipped on this one
+        files.update({relative: digest for relative, digest in retry.items() if relative not in files})
+        new_record = {'files': files, 'steps': steps_done}
+        changed = _write_if_changed(record_path(vault), record_bytes(new_record))
+        if record is None:
+            report.append(f"  file record: {record_note or 'none before this run'}, so nothing was removed; "
+                          f'it starts now: {len(files)} files in .brain/{RECORD}')
+        else:
+            report.append(f"  file record: {len(files)} files in .brain/{RECORD}"
+                          + ('' if changed else ', unchanged'))
+
+        span = f"{old_version or 'none recorded (0.0.0)'} -> {version or 'this copy (no release version)'}"
+        if not due:
+            report.append(f'  data steps: none due ({span})')
+        for step in due:
+            line = migrations.run(step, vault, cfg)  # raises StepFailed
+            steps_done.append(step.id)
+            _write_if_changed(record_path(vault), record_bytes(new_record))
+            report.append(f'  data step {step.label}: {line}')
+
+        failed = [line.strip() for line in report if line.startswith(FAILED_LINES) or ': not removed (' in line]
+        if failed:
+            raise ValueError('; '.join(failed))
+        report.append(_record_version(vault, version, no_version))  # last: the run is complete
+    except (OSError, ValueError, migrations.StepFailed) as exc:
+        kept = f".brain/{updates.VERSION_FILE} still says {old_version or 'nothing'}"
+        raise Unfinished(report, f'{exc}. {kept}, so this update is not complete; '
+                                 'fix that and run install.py again (it retries what is left)') from exc
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -428,27 +1174,43 @@ def main(argv: list[str] | None = None) -> int:
                              'names are refused). Needed once; without it and without an installed '
                              'config the identity stays neutral.')
     parser.add_argument('--home', type=Path, default=None, help='Replaces the user home for every harness file.')
-    parser.add_argument('--scope', choices=render_hooks.SCOPES, default='user',
-                        help="user: the harnesses' user-level hook files (default); project: the vault's own.")
-    parser.add_argument('--statusline', action='store_true', help='Enable the Claude Code status line.')
-    parser.add_argument('--no-skills', action='store_true',
-                        help="Do not link the hub's skills (.brain/skills/) into the harnesses.")
+    parser.add_argument('--scope', choices=render_hooks.SCOPES, default=None,
+                        help="user: the harnesses' user-level hook files (a first install's default); "
+                             "project: the vault's own. Without it a later run repeats the recorded scope.")
+    switches = (
+        ('statusline', 'Enable the Claude Code status line.', "Remove this vault's Claude Code status line."),
+        ('skills', "Link the hub's skills (.brain/skills/) into the harnesses (a first install's default).",
+         "Do not link the hub's skills (.brain/skills/) into the harnesses."),
+        ('instructions', "Write the instruction block into the harnesses' user-level instruction files "
+                         "(a first install's default).",
+         "Do not write the instruction block into the harnesses' user-level instruction files."),
+    )
+    for name, on, off in switches:
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument(f'--{name}', dest=name, action='store_const', const=True, default=None,
+                           help=on + ' Without either, a later run repeats the recorded choice.')
+        group.add_argument(f'--no-{name}', dest=name, action='store_const', const=False, help=off)
+    parser.add_argument('--python', type=Path, default=None,
+                        help='The Python the hooks run with (default: the recorded one while it exists, '
+                             'else the one running install.py).')
     parser.add_argument('--adopt-skills', action='store_true',
                         help="Move the user's own skills from each configured harness's skill folder into "
                              '.brain/skills/ and link them back (backed up first; uninstall.py puts them back).')
-    parser.add_argument('--no-instructions', action='store_true',
-                        help="Do not write the instruction block into the harnesses' user-level instruction files.")
     args = parser.parse_args(argv)
-    if args.adopt_skills and (args.no_skills or args.scope == 'project'):
+    if args.adopt_skills and (args.skills is False or args.scope == 'project'):
         parser.error('--adopt-skills works on the user-level skill folders; '
                      'it cannot be combined with --no-skills or --scope project')
+    given = {key: getattr(args, key) for key in DEFAULTS if getattr(args, key) is not None}
     vault = args.vault.expanduser().resolve()
     home = (args.home or Path.home()).expanduser().resolve()
     try:
         if not vault.is_dir():
             raise ValueError(f'{vault} is not a folder')
-        report = install(vault, args.config, home, args.scope, args.statusline, not args.no_skills,
-                         not args.no_instructions, args.adopt_skills)
+        report = install(vault, args.config, home, given, args.python, args.adopt_skills)
+    except Unfinished as exc:
+        print('\n'.join(exc.report))
+        print(f'install.py: error: {exc}', file=sys.stderr)
+        return 1
     except (ValueError, OSError) as exc:
         print(f'install.py: error: {exc}', file=sys.stderr)
         return 1

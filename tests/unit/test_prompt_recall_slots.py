@@ -182,7 +182,10 @@ class HookSlotTests(unittest.TestCase):
 
     def shown(self, text: str) -> list[str]:
         root = self.vault.as_posix() + '/'
-        return [line.split(' (', 1)[0].split('. ', 1)[1].removeprefix(root) for line in text.splitlines()[1:]]
+        return [line.removeprefix('- ').split(' — ', 1)[0].removeprefix(root) for line in text.splitlines()[1:]]
+
+    def ordered(self) -> list[str]:
+        return [hit['path'] for hit in prompt_recall.find(PROMPT, True)]
 
     def test_the_receipts_do_outscore_everything_else(self):
         # The fixture's premise: the two best hits are receipts, every receipt outscores every
@@ -199,20 +202,22 @@ class HookSlotTests(unittest.TestCase):
         lines = text.splitlines()
         self.assertEqual(lines[0], prompt_recall.HEADER)
         self.assertIn('knowledge notes first, then tasks, skills, project cards and hub files', lines[0])
-        self.assertEqual(self.shown(text), [
+        order = [
             'knowledge/concepts/heron-1.md', 'knowledge/concepts/heron-2.md', 'knowledge/concepts/heron-3.md',
             '600-Life/birding.md', '500-Projects/heron-reserve.md', 'tasks/heron-survey.md',
-            '.brain/skills/marsh-walk/SKILL.md'], text)
+            '.brain/skills/marsh-walk/SKILL.md']
+        self.assertEqual(self.ordered(), order)
+        self.assertEqual(self.shown(text), order[:prompt_recall.SHOWN], text)
         self.assertNotIn('/receipts/', text)
-        self.assertIn('[task active, due 2026-11-20]', text)
         self.assertNotIn('[…]', text)
 
     def test_with_no_knowledge_note_the_other_files_still_show(self):
         shutil.rmtree(self.vault / 'knowledge')
         recall.build('bm25')
-        self.assertEqual(self.shown(self.hook()), [
-            '600-Life/birding.md', '500-Projects/heron-reserve.md', 'tasks/heron-survey.md',
-            '.brain/skills/marsh-walk/SKILL.md'])
+        order = ['600-Life/birding.md', '500-Projects/heron-reserve.md', 'tasks/heron-survey.md',
+                 '.brain/skills/marsh-walk/SKILL.md']
+        self.assertEqual(self.ordered(), order)
+        self.assertEqual(self.shown(self.hook()), order[:prompt_recall.SHOWN])
 
     def test_a_vault_whose_only_hits_are_receipts_shows_nothing(self):
         for folder in ('knowledge', 'tasks', '.brain', '500-Projects', '600-Life'):
@@ -224,33 +229,39 @@ class HookSlotTests(unittest.TestCase):
         self.assertEqual(self.hook(), prompt_recall.EMPTY)
 
 
-class CapTests(unittest.TestCase):
-    """Seven hits at full preview length, with task stamps and long paths, arrive whole."""
+class ShortBlockTests(unittest.TestCase):
+    """The block shows the first SHOWN hits as `path — title` lines, whole, task stamps included."""
 
-    def test_seven_full_lines_fit_under_the_cap(self):
+    def test_the_first_three_hits_arrive_whole_as_path_and_title(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         vault = Path(tmp.name) / 'vault'
         hits = []
         for number in range(1, 8):
-            folder = 'knowledge/concepts' if number <= 3 else 'tasks'
+            folder = 'knowledge/concepts' if number <= 2 else 'tasks'
             # Each line's full path is 190 characters, whatever the temporary folder's length.
             name = f'{number}-'.ljust(190 - len(f'{vault.as_posix()}/{folder}/.md'), 'n')
-            self.assertGreater(len(name), 40)
             if folder == 'tasks':
                 task(vault, name, title=f'Task {number}', status='waiting', due_at='2026-12-01')
-            preview = f'Preview {number}: ' + ' '.join(['wordy'] * 60)  # longer than PREVIEW_CHARS
+            preview = f'Title {number} ' + ' '.join(['wordy'] * 60) + '\nsecond line never shown'
             hits.append({'path': f'{folder}/{name}.md', 'score': 0.9 - number / 100, 'preview': preview})
         text = prompt_recall.format_hits(vault, hits)
         lines = text.splitlines()
-        self.assertEqual(len(lines), 8, text)
+        self.assertEqual(lines[0], prompt_recall.HEADER)
+        self.assertEqual(len(lines), 1 + prompt_recall.SHOWN, text)
         self.assertNotIn('[…]', text)
-        for number, (line, hit) in enumerate(zip(lines[1:], hits), 1):
-            with self.subTest(number):
-                self.assertEqual(len(line.split(' (', 1)[0].split('. ', 1)[1]), 190)
-                self.assertTrue(line.endswith('— ' + hit['preview'][:prompt_recall.PREVIEW_CHARS]), line)
-                if number > 3:
-                    self.assertIn('[task waiting, due 2026-12-01]', line)
+        self.assertNotIn('second line', text)
+        self.assertNotIn('(0.', text)  # no score
+        for line, hit in zip(lines[1:], hits):
+            with self.subTest(hit['path']):
+                title = ' '.join(hit['preview'].splitlines()[0].split())[:prompt_recall.TITLE_CHARS]
+                self.assertTrue(line.startswith(f"- {vault.as_posix()}/{hit['path']} — {title}"), line)
+        self.assertTrue(lines[3].endswith('[task waiting, due 2026-12-01]'), lines[3])
+
+    def test_a_hit_without_a_preview_shows_its_file_name(self):
+        text = prompt_recall.format_hits(Path('/v'), [{'path': 'knowledge/concepts/otter-sleep.md',
+                                                        'score': 0.5, 'preview': ''}])
+        self.assertTrue(text.splitlines()[1].endswith(' — otter-sleep'), text)
 
 
 class BackgroundRefreshTests(unittest.TestCase):

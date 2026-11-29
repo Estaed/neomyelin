@@ -19,6 +19,54 @@ tested.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-11-29
+
+### Added
+
+- **One command updates NeoMyelin:** say "update" and the assistant runs
+  `.brain/scripts/update.py` in the vault. It downloads the latest release, checks it against the
+  release's SHA-256 and checks every file in it before anything is unpacked, runs the new
+  installer, then shows what changed and anything left to do (such as approving changed hooks in
+  Codex with `/hooks`). `--check` only looks; `--zip` installs a release you downloaded. A stop
+  says why and changes nothing.
+- **The installer remembers how you installed:** the scope, skills, instructions, status line
+  and the Python the hooks run with are recorded in `.brain/config.json`, so an update repeats
+  them and each hook runs once. Vaults installed before this release get their choices read from
+  their files; when the files cannot tell, the installer writes nothing and names the flag to
+  pass. Every choice can now be turned either way (`--skills`, `--instructions`,
+  `--no-statusline` are new), and turning skills or instructions off takes back NeoMyelin's links
+  and blocks.
+- **Updates clean up after themselves:** the installer keeps a record of the files it wrote
+  (`.brain/install-record.json`). A file a newer release no longer ships is removed, unless you
+  changed it: then it is kept and named. A shipped file you edited is copied to `.brain/.backup/`
+  before it is replaced. A step a release needs on your data runs once, and `.brain/VERSION` is
+  written last, so an update cut short never claims the new version.
+- **Doctor sees Codex hooks Codex has not approved:** Codex skips a hook nobody approved in
+  `/hooks`, without a word. `doctor.py` now names each NeoMyelin hook Codex will skip, and warns
+  when the hook file changed after Codex last saved its approvals.
+
+### Changed
+
+- **The update notice comes from the assistant too, every session:** until you update, every
+  new session opens with one sentence from the assistant in your language saying a new release is
+  out (it used to be once a day); the harness's own line stays as the backup.
+- **The recall block is three short lines:** under each message the assistant now sees at most
+  three files, each as its path and title, knowledge notes first. Scores and excerpts are gone; on
+  the original brain's replay test the short block found what the work needed more often than the long one.
+- **More reactions are kept per night:** the nightly reactions check keeps up to 30 of each kind
+  (was 8), so a busy day's reactions are no longer dropped.
+
+### Fixed
+
+- **Another vault is never taken for yours:** on macOS and Linux a vault whose path ends with
+  yours (`/backup/vault` next to `/vault`) counted as yours, so installing or uninstalling one could
+  drop the other's hooks, status line or instruction block. The vault's path is now matched whole.
+
+### Removed
+
+- **Doctor's "Symptom lines" check:** it warned about knowledge notes without a `symptoms:` line.
+  The original brain dropped it as noise; recall still reads the lines when a note has them.
+
 ## [1.5.0] - 2026-11-10
 
 ### Added

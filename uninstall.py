@@ -33,6 +33,7 @@ import argparse
 import codecs
 import os
 from pathlib import Path
+import re
 import sys
 
 from install import config, render_hooks, render_instructions, skills_hub
@@ -63,7 +64,8 @@ def _block_vault_is(text: str, vault: Path) -> bool:
     start = text.index(render_instructions.BLOCK_START)
     block = text[start:text.index(render_instructions.BLOCK_END, start)]
     block = block.replace('\\ ', ' ')  # Claude's import line escapes each space in the path
-    return f'{vault.as_posix()}/'.casefold() in block.replace('\\', '/').casefold()
+    return re.search(render_hooks.PATH_START + re.escape(f'{vault.as_posix()}/'.casefold()),
+                     block.replace('\\', '/').casefold()) is not None
 
 
 def _instructions(vault: Path, home: Path, others: set[str]) -> list[str]:

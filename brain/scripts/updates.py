@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Tell the user, once a day until they update, when a newer NeoMyelin release is out.
+"""Tell the user, at every session start until they update, when a newer NeoMyelin release is out.
 
 Session start (memory_context.py) calls `session_notice`, which reads files in the vault and never
-the network. It returns one `[Memory: Update]` line for the model and one short message the
-harness shows the user itself (`systemMessage`), so the notice never rests on the model repeating
-it, when all of these hold:
+the network. It returns one `[Memory: Update]` line for the model, which tells it to open its first
+reply with one sentence in the user's language, and one short message the harness shows the user
+itself (`systemMessage`, the backup: users skip the hook's own line, 2026-11-29), when all of these
+hold:
 
 - the notice is on: `update_notice` in the config is not false, and config.UPDATE_NOTICE_ENV is
   not off;
 - install.py recorded this vault's version in `.brain/VERSION` (from the release's VERSION file).
   A copy without one records none, and an unknown version is never "outdated";
 - the cached latest release (`.brain/.state/update-check.json`) is newer, compared as numbers
-  x.y.z, and fresh: the last check worked and was made within FRESH;
-- this vault was not told about that version today: `.brain/.state/update-notices/<version>.<day>`
-  is created exclusively, so of two sessions starting together only one shows it. The notice
-  comes back each day until the vault runs that version or a newer one.
+  x.y.z, and fresh: the last check worked and was made within FRESH.
+
+It comes at every session start until the vault runs that version or a newer one: once a day was
+easy to miss or put off (the owner's call, 2026-11-30).
 
 When a check is due, session start starts `updates.py --check` detached (no console window,
 NEOMYELIN_INVOKED_BY set) and returns at once. That process makes one request to GitHub's
@@ -59,7 +60,6 @@ GUIDE = f'https://raw.githubusercontent.com/{config.RELEASE_REPO}/main/INSTALL.m
 VERSION_FILE = 'VERSION'           # in .brain/, written by install.py
 CACHE = 'update-check.json'        # in .brain/.state/, written only by the check
 CLAIM = 'update-check.claim'       # in .brain/.state/, while a check runs
-NOTICES = 'update-notices'         # in .brain/.state/, `<version>.<day>` of the last day told
 INVOKED_ENV = 'NEOMYELIN_INVOKED_BY'  # memory_context.INVOKED_ENV: the layer's own processes
 OFF = {'off', '0', 'false', 'no'}
 
@@ -167,38 +167,26 @@ def newer(cache: dict, installed: str, now: float) -> dict | None:
     return latest
 
 
-def first_today(vault: Path, version: str, now: float) -> bool:
-    """True once per version per local day per vault. The marker is created exclusively, so of two
-    sessions starting together one gets True; a marker that cannot be written means no notice,
-    never one on every session. The markers of earlier days go once today's is written."""
-    folder = state_dir(vault) / NOTICES
-    marker = f'{version}.{dt.datetime.fromtimestamp(now).date().isoformat()}'
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-        with (folder / marker).open('x', encoding='utf-8', newline='\n') as handle:
-            handle.write(dt.datetime.now().astimezone().isoformat(timespec='seconds') + '\n')
-    except OSError:
-        return False
-    for old in folder.iterdir():
-        if old.name != marker:
-            try:
-                old.unlink()
-            except OSError:
-                pass
-    return True
+def update_command(vault: Path) -> str:
+    """The one command that updates this vault (update.py), runnable from any folder."""
+    launcher = 'py -3' if os.name == 'nt' else 'python3'
+    return f'{launcher} "{(vault / ".brain" / "scripts" / "update.py").as_posix()}"'
 
 
 def notice_line(vault: Path, installed: str, latest: dict) -> str:
-    launcher = 'py -3' if os.name == 'nt' else 'python3'
     return (f"[Memory: Update] NeoMyelin {latest['version']} is out; this vault runs {installed}. "
-            f"The user is shown this once a day until they update; the release notes are at "
-            f"{latest['url']}. When they ask you to update, follow the Updating section of {GUIDE} "
-            f'(download the release, run `{launcher} install.py --vault "{vault}"` from its folder).')
+            f"Open your first reply with one plain sentence in the user's language saying so and that "
+            f"they can just say \"update\" (for example: \"NeoMyelin {latest['version']} is out, say update "
+            f"and I'll do it.\"), then answer what they asked. This comes at every session start until "
+            f"they update; the release notes are at {latest['url']}. When they ask you to update, run "
+            f"`{update_command(vault)}`, then tell them in a few lines what its output says changed and "
+            f"anything it says they still have to do (Codex `/hooks`). If that script is missing, follow "
+            f"the Updating section of {GUIDE}.")
 
 
 def user_message(installed: str, latest: dict) -> str:
     return (f"NeoMyelin {latest['version']} is out (you have {installed}). "
-            f"What's new: {latest['url']} - ask your assistant to update.")
+            f"What's new: {latest['url']} - say \"update\" to your assistant.")
 
 
 def claim(vault: Path) -> bool:
@@ -263,8 +251,7 @@ def session_notice(cfg: dict, now: float | None = None, start: bool = True) -> t
     now = time.time() if now is None else now
     cache = read_cache(vault)
     latest = newer(cache, installed, now)
-    text = (('', '') if not (latest and first_today(vault, latest['version'], now))
-            else (notice_line(vault, installed, latest), user_message(installed, latest)))
+    text = (notice_line(vault, installed, latest), user_message(installed, latest)) if latest else ('', '')
     if start and not os.environ.get(INVOKED_ENV) and due(cache, now) and claim(vault):
         # Another session's check may have finished between the read above and the claim.
         if due(read_cache(vault), now):

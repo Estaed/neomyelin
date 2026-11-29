@@ -294,19 +294,6 @@ class SymptomChunkTests(unittest.TestCase):
         self.assertEqual((rows[0]['path'], rows[0]['preview']), (TARGET, FIX))
         self.assertFalse([row for row in rows if 'When needed' in row['preview']])
 
-    # --- the doctor baseline ----------------------------------------------------------------
-
-    def test_the_first_build_records_the_notes_doctor_does_not_check(self):
-        # Session start and the nightly run build the index before any note is written after an
-        # update, so the notes there then are the ones that predate this release.
-        recall.build('bm25')
-        baseline = self.vault / recall.SYMPTOMS_BASELINE
-        recorded = json.loads(baseline.read_text(encoding='utf-8'))
-        self.assertEqual(recorded['notes'], ['other-tools.md', 'screen-time.md'])
-        write(self.vault / TARGET, note())
-        recall.build('bm25')
-        self.assertEqual(json.loads(baseline.read_text(encoding='utf-8')), recorded)
-
 
 if __name__ == '__main__':
     unittest.main()

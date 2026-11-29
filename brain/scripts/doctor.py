@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only health report for a NeoMyelin vault (one exception: check_symptom_lines records its
-baseline once)."""
+"""Read-only health report for a NeoMyelin vault."""
 from __future__ import annotations
 
 import argparse
@@ -133,6 +132,72 @@ def _registration(root: Path, home: Path) -> tuple[str, str]:
     if problems:
         return WARNING, "; ".join(problems[:3]) + f"; {detail}"
     return OK, detail + "; session/recall/receipt scripts present"
+
+
+def _codex_key(text: str) -> str:
+    return text.replace("\\", "/").casefold()
+
+
+def check_codex_approval(root: Path, home: Path | None = None) -> tuple[str, str]:
+    """NeoMyelin's Codex hooks that Codex will skip. Codex runs a hook only when its user config
+    (`<home>/.codex/config.toml`) holds a `[hooks.state.'<hooks.json path>:<event>:<group>:<index>']`
+    trust entry for it, made by approving it in `/hooks`; an added hook, or one whose place moved,
+    is skipped with no message anywhere (codex-rs hooks discovery, read 2026-11-11; key format seen
+    in Codex 0.171.0, 2026-11-29). A hook changed under an old key cannot be seen from here (the
+    hash is Codex's own), except by the dates: a hook file newer than config.toml means nothing
+    was approved since it changed."""
+    import tomllib
+    import render_hooks
+    cfg = config.load(root / ".brain" / "config.json")
+    if "codex" not in cfg["harnesses"]:
+        return OK, "Codex is not a configured harness"
+    if shutil.which(render_hooks.CLIS["codex"]) is None:
+        return OK, "Codex is not installed"
+    home = home or Path.home()
+    config_file = home / ".codex" / "config.toml"
+    try:
+        state = tomllib.loads(config_file.read_text(encoding="utf-8-sig")).get("hooks", {}).get("state", {})
+    except FileNotFoundError:
+        state = {}
+    except (OSError, UnicodeError, ValueError) as exc:
+        return WARNING, f"cannot read {config_file}: {_one_line(exc, 120)}"
+    trusted = {_codex_key(key) for key in state} if isinstance(state, dict) else set()
+    brain = _codex_key(str(root / ".brain")) + "/"
+    unapproved, changed, files = [], [], 0
+    for scope in ("user", "project"):
+        try:
+            hooks_file = render_hooks.settings_path("codex", scope, home, root)
+            settings, _ = render_hooks.read_settings(hooks_file)
+        except ValueError:  # Unsupported is a ValueError too
+            continue
+        groups = settings.get("hooks", {}) if isinstance(settings, dict) else {}
+        ours = 0
+        for event, entries in (groups.items() if isinstance(groups, dict) else []):
+            snake = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+            for g, group in enumerate(entries if isinstance(entries, list) else []):
+                for i, hook in enumerate(group.get("hooks", []) if isinstance(group, dict) else []):
+                    command = hook.get("command", "") if isinstance(hook, dict) else ""
+                    if brain not in _codex_key(str(command)):
+                        continue
+                    ours += 1
+                    if f"{_codex_key(str(hooks_file))}:{snake}:{g}:{i}" not in trusted:
+                        unapproved.append(f"{event} ({scope})")
+        if ours:
+            files += 1
+            try:
+                if not config_file.exists() or hooks_file.stat().st_mtime > config_file.stat().st_mtime:
+                    changed.append(str(hooks_file))
+            except OSError:
+                pass
+    if not files:
+        return OK, "no NeoMyelin hook in Codex's hook files (the Hooks row says whether one should be)"
+    if unapproved:
+        return WARNING, ("Codex skips these NeoMyelin hooks silently until they are approved: "
+                         + ", ".join(sorted(set(unapproved))) + ". Open Codex, run /hooks and approve them.")
+    if changed:
+        return WARNING, (f"{', '.join(changed)} changed after Codex last saved its approvals; if /hooks "
+                         "in Codex lists NeoMyelin's hooks as new or changed, approve them again")
+    return OK, "every NeoMyelin hook is approved in Codex"
 
 
 def check_tools(root: Path) -> tuple[str, str]:
@@ -452,69 +517,6 @@ def check_patterns(root: Path, now: dt.datetime | None = None) -> tuple[str, str
     return OK, f"{sum(last)} of the last {len(last)} pattern runs added a pattern or evidence"
 
 
-def check_symptom_lines(root: Path, now: dt.datetime | None = None) -> tuple[str, str]:
-    """Warn when a knowledge note was written without a `symptoms:` line recall can read.
-
-    Recall matches a question to those lines (the user's own words for when the note is needed),
-    not to the note's title; where this was ported from, they took the prompt hook from 26 to 29 of
-    30 target notes. The instructions ask every note writer for the line, and this check keeps it
-    from relying on memory. It reads the line with recall's own parser, so a line recall would
-    ignore (a YAML block list, an unquoted item) counts as missing.
-
-    Notes older than this release are never flagged: it cannot write their lines. Older means
-    present when the release first ran in this vault, recorded once in recall.SYMPTOMS_BASELINE
-    (on a fresh vault, none) by the first recall index build, which an update's first session
-    start or nightly run makes before any note is written, or by this check if it runs first; the
-    one file this report writes without --save."""
-    import recall
-    notes = sorted((root / "knowledge" / "concepts").glob("*.md"))
-    baseline = recall.SYMPTOMS_BASELINE.as_posix()
-    try:
-        recall.record_symptoms_baseline(root, (now or dt.datetime.now().astimezone()).date().isoformat())
-    except OSError as exc:
-        return WARNING, f"cannot record {baseline} ({_one_line(exc, 80)}); no note was checked"
-    try:
-        data = json.loads((root / baseline).read_text(encoding="utf-8"))
-        older = data["notes"]
-        if not isinstance(older, list) or not all(isinstance(name, str) for name in older):
-            raise ValueError("notes is not a list of file names")
-    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
-        return WARNING, (f"{baseline} is unreadable ({_one_line(exc, 80)}); delete it and run "
-                         "doctor.py again (every knowledge note there then counts as older)")
-    since = str(data.get("recorded_at") or "the first check")
-    skipped = set(older)
-    checked, missing = 0, []
-    for path in notes:
-        if path.name in skipped:
-            continue
-        try:
-            raw = path.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeError):
-            continue  # recall reports a note it cannot read
-        checked += 1
-        if not recall.symptom_lines(raw):
-            missing.append(path.name)
-    older_count = sum(1 for path in notes if path.name in skipped)
-    if missing:
-        # _safe cuts a detail at 240 characters, so the head stays short and three names fit whole
-        # when they can (the knowledge audit's own names, at most 60 characters, always do);
-        # longer ones are each cut to an equal share so that all three still show. The fix follows
-        # when the names leave room for it whole; the names come first.
-        head = f"{len(missing)} knowledge note(s) lack a `symptoms: [...]` line: "
-        more = " ..." if len(missing) > 3 else ""
-        names = missing[:3]
-        room = 240 - len(head) - len(more) - 2 * (len(names) - 1)
-        if sum(len(name) for name in names) > room:
-            names = [_one_line(name, room // len(names)) for name in names]
-        detail = head + ", ".join(names) + more
-        fix = "; add 2-3 'when needed' lines in the user's own words"
-        return WARNING, detail + fix if len(detail) + len(fix) <= 240 else detail
-    if not checked:
-        return OK, f"no knowledge note written since {since} to check ({older_count} older not checked)"
-    return OK, (f"all {checked} knowledge note(s) written since {since} have a symptoms line "
-                f"({older_count} older not checked)")
-
-
 def _safe(name: str, function: Callable[[], tuple[str, str]]) -> Check:
     try:
         status, detail = function()
@@ -544,7 +546,9 @@ def check_skills(root: Path, home: Path | None = None) -> tuple[str, str]:
 
 def run_checks(root: Path, now: dt.datetime | None = None, home: Path | None = None) -> list[Check]:
     return [
-        _safe("Hooks", lambda: check_hooks(root, home)), _safe("Tools", lambda: check_tools(root)),
+        _safe("Hooks", lambda: check_hooks(root, home)),
+        _safe("Codex hook approval", lambda: check_codex_approval(root, home)),
+        _safe("Tools", lambda: check_tools(root)),
         _safe("Skills", lambda: check_skills(root, home)),
         _safe("Daily", lambda: check_daily(root, now)), _safe("Health", lambda: check_health(root, now)),
         _safe("Rules", lambda: check_rules(root)), _safe("Session context", lambda: check_session_context(root)),
@@ -554,7 +558,6 @@ def run_checks(root: Path, now: dt.datetime | None = None, home: Path | None = N
         _safe("Pending decisions", lambda: check_pending_decisions(root)),
         _safe("Retired references", lambda: check_retired_references(root)),
         _safe("Pattern evolution", lambda: check_patterns(root, now)),
-        _safe("Symptom lines", lambda: check_symptom_lines(root, now)),
     ]
 
 

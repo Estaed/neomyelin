@@ -61,8 +61,8 @@ class RecallHookTests(unittest.TestCase):
         text = self.hook(OTTER_PROMPT)
         lines = text.splitlines()
         self.assertEqual(lines[0], prompt_recall.HEADER)
-        self.assertTrue(lines[1].startswith(f'1. {self.note("knowledge/otter.md")} ('), text)
-        self.assertIn('— The sea otter wraps itself in kelp to sleep.', lines[1])
+        self.assertEqual(lines[1], f'- {self.note("knowledge/otter.md")} — The sea otter wraps itself in kelp to sleep.',
+                         text)
         self.assertNotIn('bread.md', text)
         self.refresh.assert_called_once_with()
 
@@ -83,7 +83,7 @@ class RecallHookTests(unittest.TestCase):
              next_action='count the sea otter rafts', due_at='2026-10-02')
         recall.build('bm25')
         text = self.hook('When is the sea otter survey in the kelp due?')
-        self.assertIn(f'{self.note("tasks/otter-survey.md")} (', text)
+        self.assertIn(f'- {self.note("tasks/otter-survey.md")} — ', text)
         self.assertIn('[task active, due 2026-10-02]', text)
         # The index is not rebuilt: the stamp reads the file, not the index.
         task(self.vault, 'otter-survey', title='Otter survey in the kelp', status='waiting',
