@@ -16,8 +16,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_DIRS = ('tests/unit', 'tests/acceptance')
@@ -56,13 +58,39 @@ def compile_all(root: Path = ROOT) -> list[str]:
     return errors
 
 
-def run_tests(root: Path = ROOT) -> list[str]:
+def preview_acceptance(root: Path, version: str, tmp: Path) -> list[str]:
+    """Exercise the shipped installer first. Existing acceptance cases require stable install semantics."""
+    vault, home = tmp / 'vault', tmp / 'home'
+    vault.mkdir()
+    home.mkdir()
+    cmd = [sys.executable, 'install.py', '--vault', str(vault), '--home', str(home)]
+    for scope, blocked in [('user', True), ('project', False), ('project', True)]:
+        result = subprocess.run(cmd + ['--scope', scope], cwd=root, env=_test_env(),
+                                capture_output=True, encoding='utf-8')
+        if blocked:
+            if not result.returncode or 'Preview builds require' not in result.stdout + result.stderr:
+                return [f'preview installer did not block {scope} install as expected']
+        elif result.returncode or (vault / '.brain/VERSION').read_text().strip() != version:
+            return [f'preview install failed for {version}: {result.stderr}']
+    print('Preview install and scope checks passed. Running stable acceptance in a temporary copy.', flush=True)
+    fixture = shutil.copytree(root, tmp / 'stable')
+    (fixture / 'VERSION').write_text(version.partition('-')[0] + '\n', encoding='utf-8')
+    return run_tests(fixture, ('tests/acceptance',))
+
+
+def run_tests(root: Path = ROOT, folders: tuple[str, ...] = TEST_DIRS) -> list[str]:
     failures = []
-    for folder in TEST_DIRS:
+    for folder in folders:
         if not (root / folder).is_dir():
             failures.append(f'{folder}: missing')
             continue
         print(f'--- {folder}', flush=True)
+        if folder == 'tests/acceptance' and (root / 'VERSION').is_file():
+            version = (root / 'VERSION').read_text(encoding='utf-8').strip()
+            if '-' in version:
+                with tempfile.TemporaryDirectory() as tmp:
+                    failures.extend(preview_acceptance(root, version, Path(tmp)))
+                continue
         result = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', folder, '-t', folder],
                                 cwd=root, env=_test_env())
         if result.returncode != 0:
