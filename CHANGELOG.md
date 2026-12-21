@@ -19,6 +19,11 @@ tested.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Session context:** Very long rules could hide your Core and current reminders.
+  The session now keeps a short Core and reminders and points to Rules.md when it clips rules.
+
 ## [1.6.0] - 2026-11-29
 
 ### Added

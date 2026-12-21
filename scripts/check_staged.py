@@ -26,7 +26,8 @@ def main() -> int:
         return 1
     hits = []
     for name in filter(None, names):
-        if gate.skipped(name):
+        if name.startswith((".local-plan/", "tasks/", "reports/", "references/")) or name in ("notes.md", "docs/blueprint.md", "docs/TASKS_INDEX.md"):
+            hits.append(f"private planning file: {name}")
             continue
         staged = subprocess.run(['git', 'show', f':{name}'], capture_output=True, check=False)
         try:
