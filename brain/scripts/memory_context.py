@@ -10,9 +10,9 @@ the new session:
                             user as `systemMessage` (updates.py: the cache only; a due check runs
                             detached and never holds the session up)
     [Memory: Session]       the receipt `session` value the receipt reminder (receipt_gate.py) matches
-    [Memory: Rules]         <companion>/Rules.md, whole
-    [Memory: Core]          <companion>/Core.md, whole
-    [Memory: Personality]   <companion>/Personality.md, whole
+    [Memory: Rules]         <companion>/Rules.md
+    [Memory: Core]          <companion>/Core.md
+    [Memory: Personality]   <companion>/Personality.md
     [Memory: Last Receipt]  newest receipt of this project (receipts/), clipped
     [Memory: Reminders]     the brain's alarms first and never cut (health: nightly job errors and
                             the last doctor --save; failed nightly steps; reaction debt; evolution;
@@ -35,11 +35,11 @@ the label. Each reminder source fails alone: a broken one becomes one warning li
 broken hook.
 
 Labels are English; the vault text under them stays in whatever language it was written in.
-Only the growing sections are clipped. Rules, Core and Personality print whole: a byte cap
+Rules, Core and Personality normally print whole: a byte cap
 once silently cut the two strongest personality lines, so their owners keep them short and
 they are squeezed only as a last resort. Over TOTAL_CAP or HARNESS_CAP the project list gives way
-first: to names only, then, after the last receipt, entirely; only then are the reminders (the
-alarms at their head) and Core and Personality cut.
+first: to names only, then, after the last receipt, entirely. Keep the bounded reminders
+and a short Core even when Rules itself must be clipped.
 """
 from __future__ import annotations
 
@@ -946,7 +946,7 @@ def session_start_context(hook_input: str, *, cfg: dict | None = None, emit: boo
         # The project list gives way first: to names only (a name still answers "does it exist
         # already?"), then, after the last receipt, entirely, so the alarms at the head of the
         # reminders are never cut while it shows. The whole-printed files only as a last resort.
-        for key in ('project_names', 'last_receipt', 'no_projects', 'reminders', 'core', 'personality'):
+        for key in ('project_names', 'last_receipt', 'no_projects'):
             overflow = measure(context) - cap
             if overflow <= 0:
                 break
@@ -969,10 +969,33 @@ def session_start_context(hook_input: str, *, cfg: dict | None = None, emit: boo
     context = build()
     context = squeeze(context, TOTAL_CAP, lambda text: len(text.encode('utf-8')))
     context = squeeze(context, HARNESS_CAP, _harness_length)
+    # Charge the headings, separators and clip notice before filling the remaining space.
+    # A single long line may be the entire file, so keep a prefix on character boundaries.
+    for key in ('personality', 'core', 'rules'):
+        if _harness_length(context) <= HARNESS_CAP and len(context.encode('utf-8')) <= TOTAL_CAP:
+            break
+        text = values[key]
+        if not text:
+            continue
+        note = _more(sources[key])
+        if key == 'rules':
+            note = f'[Memory warning] Rules did not fit and were clipped. Read {sources[key]}'
+        values[key] = '\n' + note
+        base = build()
+        # Reserve as much space for Core as for one full reminders section.
+        floor = CAPS['reminders'] if key == 'core' else 0
+        byte_room = max(floor, TOTAL_CAP - len(base.encode('utf-8')))
+        unit_room = max(floor, HARNESS_CAP - _harness_length(base))
+        prefix = text.encode('utf-8')[:byte_room].decode('utf-8', 'ignore')
+        prefix = prefix.encode('utf-16-le')[:2 * unit_room].decode('utf-16-le', 'ignore')
+        shorter = prefix + '\n' + note if prefix else note
+        values[key] = shorter if len(shorter.encode('utf-8')) < len(text.encode('utf-8')) else text
+        context = build()
+
+    # The identity or warnings alone can exhaust the budget with malformed configuration.
     if _harness_length(context) > HARNESS_CAP or len(context.encode('utf-8')) > TOTAL_CAP:
-        context = '\n\n'.join(head + [
-            f'[Memory warning] The session context did not fit in {TOTAL_CAP} bytes: '
-            f'{FILES["rules"]} is over budget; shorten it.'] + ([session_line] if session_line else []))
+        context = '\n\n'.join(['[Memory warning] Session metadata did not fit. Check config and Rules.md.']
+                              + ([session_line] if session_line else []))
 
     output = _emit(context, update_message)
     if emit:

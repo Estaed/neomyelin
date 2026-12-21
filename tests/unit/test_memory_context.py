@@ -163,6 +163,18 @@ class SessionStartTests(unittest.TestCase):
             os.environ[memory_context.SMOKE_ENV] = bad
             self.assertNotIn('[Memory: Check]', context_of(self.cfg, self.vault), bad)
 
+    def test_rule_pressure_keeps_core_and_current_task(self):
+        task(self.vault, 'mine', title='Prune roses', status='active', project='Garden', next_action='buy shears')
+        for count, char in ((12000, 'r'), (9700, 'r'), (6000, '🔮')):
+            with self.subTest(count=count):
+                write(self.vault / COMPANION / 'Rules.md', 'First rule. ' + char * count)
+                context = context_of(self.cfg, self.project)
+                self.assertLessEqual(len(context.encode('utf-8')), 11500)
+                self.assertLessEqual(len(context.encode('utf-16-le')) // 2, 9800)
+                for marker in ('Thinking partner.', 'Prune roses — buy shears', '[Memory: Session]',
+                               '[Memory: Identity]', 'Rules.md', 'First rule.'):
+                    self.assertTrue(marker in context, marker)
+
     def test_oversized_rules_still_fit_the_harness_wall(self):
         write(self.vault / COMPANION / 'Rules.md', 'ğ🔮 ' * 6000)
         context = context_of(self.cfg, self.project)

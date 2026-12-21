@@ -8,3 +8,17 @@ __pycache__/
 .state/
 # Release builds from scripts/release.py
 dist/
+# Project Ignition: public
+/.local-plan/
+/notes.md
+/docs/blueprint.md
+/docs/TASKS_INDEX.md
+/tasks/
+/reports/
+/references/
+.tmp/
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+*.local.md

@@ -5,6 +5,8 @@
 ![Claude Code | Codex | Antigravity](https://img.shields.io/badge/works%20with-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-555555)
 [![MIT licence](https://img.shields.io/github/license/Estaed/neomyelin)](LICENSE)
 
+Development happens on `main`. For a stable installation, use the [latest release](https://github.com/Estaed/neomyelin/releases/latest). See [Contributing](CONTRIBUTING.md) to work on the source.
+
 **Your AI assistant remembers you between sessions, finds what you wrote, and changes only when
 your own behaviour shows it should.**
 
