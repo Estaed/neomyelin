@@ -235,6 +235,11 @@ def _config(vault: Path, given: Path | None) -> tuple[dict, Installed]:
     return cfg, before
 
 
+def preview_version(value: str) -> bool:
+    number = r'(?:0|[1-9][0-9]{0,8})'
+    return re.fullmatch(rf'{number}\.{number}\.{number}-(alpha|beta|rc)\.{number}', value) is not None
+
+
 def release_version() -> tuple[str | None, str]:
     """(version, why none): the x.y.z in this copy's VERSION file, which release.py writes into the
     release ZIP. A dev checkout has none."""
@@ -244,7 +249,7 @@ def release_version() -> tuple[str | None, str]:
         return None, 'this copy has no VERSION file'
     except (OSError, UnicodeError) as exc:
         return None, f'VERSION unreadable: {exc}'
-    if updates.parse_version(text) is None:
+    if updates.parse_version(text) is None and not preview_version(text):
         return None, f'VERSION does not hold x.y.z: {text[:40]!r}'
     return text, ''
 
@@ -970,6 +975,10 @@ def install(vault: Path, given_config: Path | None, home: Path, given: dict | No
     """Install or update; `given` holds the choices passed as flags (scope, skills, instructions,
     statusline). Raises ValueError before the first write, Unfinished after it."""
     given = dict(given or {})
+    version, no_version = release_version()
+    if version and preview_version(version):
+        if (vault / '.brain').exists() or given.get('scope') != 'project':
+            raise ValueError('Preview builds require a fresh test vault and --scope project.')
     _check_brain_folder(vault)
     _check_engine(vault)
     cfg, before = _config(vault, given_config)
@@ -1042,12 +1051,11 @@ def install(vault: Path, given_config: Path | None, home: Path, given: dict | No
     # A choice turned off takes back what this vault put at user level.
     block_removals, block_notes = ([], []) if instructions and scope == 'user' else plan_block_removal(vault, home)
     why_off = 'instructions off' if not instructions else '--scope project writes no user-level file'
-    version, no_version = release_version()
     old_version = updates.installed_version(vault)
     record, record_note = read_record(vault)
     due = migrations.pending(migrations.steps(BRAIN / 'migrations'),  # raises on a misnamed step
                              updates.parse_version(old_version) or (0, 0, 0),
-                             updates.parse_version(version) if version else None,
+                             updates.parse_version(version.partition('-')[0]) if version else None,
                              set(record['steps']) if record else set())
     brain_files = _brain_files(vault)
 
