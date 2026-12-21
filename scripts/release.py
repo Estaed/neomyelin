@@ -1,4 +1,4 @@
-"""Build and verify a stable release ZIP from a clean checkout. No network publication."""
+"""Build and verify a stable or numbered preview ZIP locally. Never publish."""
 from __future__ import annotations
 
 import argparse
@@ -24,7 +24,8 @@ PRODUCT = ('brain/', 'engine/', 'templates/', 'skills/', 'tests/', 'install.py',
 PRIVATE = ('tests/unit/test_release_notes.py',)
 NOTES = ROOT / 'docs' / 'releases'  # v<version>.md, the release body; the gate greps it
 REQUIRED = ('install.py', 'INSTALL.md', 'README.md', 'CHANGELOG.md', 'LICENSE')
-VERSION_RE = re.compile(r'(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)')  # SemVer: no leading zeros
+NUMBER = r'(?:0|[1-9][0-9]{0,8})'
+VERSION_RE = re.compile(rf'{NUMBER}\.{NUMBER}\.{NUMBER}(?:-(?:alpha|beta|rc)\.{NUMBER})?')
 
 CHANGELOG = ROOT / 'CHANGELOG.md'  # every release, newest first; it ships and gates the release
 # Keep a Changelog's groups and the bump each one needs at least (SemVer: deprecating is a MINOR).
@@ -293,7 +294,12 @@ def changelog_problems(version: str, notes: Path) -> list[str]:
         notes_name = notes.relative_to(ROOT).as_posix()
     except ValueError:
         notes_name = str(notes)
-    return release_problems(text, version, notes.read_bytes().decode('utf-8'), notes_name, today())
+    base, _, preview = version.partition('-')
+    date = today()
+    if preview:
+        # Validate the proposed release against Unreleased without dating a stable release.
+        text = text.replace(UNRELEASED, f'{UNRELEASED}\n\n## [{base}] - {date}', 1)
+    return release_problems(text, base, notes.read_bytes().decode('utf-8'), notes_name, date)
 
 
 def check(files: list[str]) -> list[str]:
@@ -340,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('version')
     args = parser.parse_args(argv)
     if not VERSION_RE.fullmatch(args.version):
-        parser.error('version must look like 1.0.0')
+        parser.error('expected X.Y.Z or X.Y.Z-alpha.N, -beta.N or -rc.N')
     notes = NOTES / f'v{args.version}.md'
     problem = notes_problem(notes)
     if problem:
