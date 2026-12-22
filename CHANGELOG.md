@@ -19,6 +19,12 @@ tested.
 
 ## [Unreleased]
 
+### Changed
+
+- **Instructions for newer models:** the assistant now sizes its testing to the risk instead of
+  repeating checks that passed, and treats another agent's warning as a claim to check. The example
+  in Rules.md no longer suggests clipped answers. Your own Rules.md stays as it is.
+
 ### Fixed
 
 - **Session context:** Very long rules could hide your Core and current reminders.

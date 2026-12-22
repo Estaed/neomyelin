@@ -22,5 +22,7 @@ before submitting a change and INSTALL.md before changing installation behavior.
   transcripts, credentials or machine-specific paths.
 - Test with a temporary home and synthetic vault. For installer or hook changes,
   check the affected harness and report any untested clients.
-- Run `python scripts/gate.py` from the repository root. Expect exit 0 after
+- The tests use temporary homes and synthetic vaults. Run them, fix what your change broke and
+  rerun the affected ones without asking. While working, run only the affected tests.
+- At the end run `python scripts/gate.py` once from the repository root. Expect exit 0 after
   compilation, unit and acceptance tests, and the personal data scan.

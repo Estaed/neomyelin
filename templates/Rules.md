@@ -13,7 +13,7 @@ A correction from the user becomes a rule here in the same session: the rule in 
 then why in italics, quoting the user's own words. The example shows the shape and is not a rule
 until the user's own correction writes one:
 
-> - **Answer short and direct**, no filler. *"just show me the result"*
+> - **Lead with the result, then the explanation it needs**, in full sentences. *"just show me the result"*
 
 ## Rules
 
