@@ -55,7 +55,9 @@ the one trust step your client needs.
 1. **Session start:** a hook prints who you are, your rules, the assistant's personality, the last
    receipt of the project you are in and what is due. In any folder, not only the vault.
 2. **Every prompt:** recall attaches the vault notes that touch the question. Pure Python search
-   out of the box; better matches when [Ollama](https://ollama.com) with `bge-m3` is running.
+   out of the box, with optional [Ollama](https://ollama.com) and `bge-m3` for semantic search.
+   If you move a note into `700-Private`, recall stops suggesting it even before the next
+   index refresh. This does not erase earlier conversations or copies of the note.
 3. **Work ends:** `brain.py`, a small engine at the vault root, records the finished work as a
    receipt (secrets in it masked), keeps tasks with their history, and rebuilds a daily log.
 4. **Nightly:** repeated friction becomes a proposed fix in `Evolution.md`; a habit seen on three
@@ -85,7 +87,7 @@ stays marked, so the same line is never proposed again. Your own lines in that f
 | **House rules in every session** | A short set of rules in the vault (`.brain/instructions/`) tells the assistant when to write a receipt, recall, and record friction, plus four working principles. Your user-level `CLAUDE.md` imports it; Codex `AGENTS.md` and Antigravity's `GEMINI.md` get a copy. Your own lines in those files stay as they are. |
 | **One home for your skills** | Skills live in the vault's `.brain/skills/`: linked into Claude Code and Codex, and named in Antigravity's `skills.json`, so a skill edited once is the same in all three. The install can move the skills you already have into it: each is backed up first, and uninstalling puts it back. |
 | **Guard rails** | A receipt reminder at the end of real work, and two gates that refuse silent damage (a git command that wipes the working tree, a shell heredoc that mangles backslashes). |
-| **Health and quota** | `doctor.py` checks the whole layer and the session start tells you when something broke; `limit` shows Claude, Codex and Antigravity quota from any folder; an optional two-line status line for Claude Code. |
+| **Health and quota** | `doctor.py` checks the vault and reports recent Git and receipt hook failures. `limit` shows Claude, Codex and Antigravity quota from any folder. Claude Code also has an optional two-line status line. |
 
 </details>
 

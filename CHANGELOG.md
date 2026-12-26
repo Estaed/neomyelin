@@ -19,6 +19,14 @@ tested.
 
 ## [Unreleased]
 
+### Added
+
+- **Hook activity:** `doctor.py` shows recent Git and receipt hook failures. The
+  diagnostic markers contain no commands, conversations or error messages.
+- **Incomplete reaction audits:** The nightly run reports missing evidence. Use
+  `reactions.py list` to see incomplete periods and `reactions.py --retry` to revisit
+  the first one.
+
 ### Changed
 
 - **Instructions for newer models:** the assistant now sizes its testing to the risk instead of
@@ -27,6 +35,14 @@ tested.
 
 ### Fixed
 
+- **Cached recall:** Moving a note into Private, deleting it or closing a task now
+  removes it from results even while the index is waiting for a refresh.
+- **Git checks:** If the running hook cannot load its checker, it denies recognized
+  Git commands and tells you how to restore the check.
+- **Receipt timing:** The reminder to record a session now waits for reported
+  background work to finish.
+- **Reaction evidence:** The nightly review keeps marked receipt lines and commit
+  subjects ahead of excerpts and file lists so busy days lose fewer corrections.
 - **Session context:** Very long rules could hide your Core and current reminders.
   The session now keeps a short Core and reminders and points to Rules.md when it clips rules.
 

@@ -93,7 +93,11 @@ keeps its line endings and BOM.
 - **Codex and agy elsewhere:** a plain `python script args` command (`shlex`-quoted).
 - **Exit codes:** every hook exits 0; a bad call exits 1, never 2, because exit code 2 from a
   UserPromptSubmit, PreToolUse or Stop hook makes Claude Code block the prompt, the tool call or
-  the stop. A gate that fails lets the call through.
+  the stop. If the Git checker fails to load or run, `git_gate.py` denies recognized
+  Git commands. Restore the scripts with the installer. The fallback recognizes direct
+  invocations and common shell wrappers. It cannot identify every dynamically built
+  command. It relies on the client starting Python and honoring the response. The
+  separate line-ending check remains best effort.
 
 ## 4. One-time trust and approval steps
 
@@ -126,7 +130,12 @@ for a snap with one line saying so, and still writes the instruction block into 
 
 - **Recall** (`prompt_recall.py`) searches with recall's engine without waiting for indexing (a
   detached `recall.py --update`, no console window, at most every 5 minutes), within an 8-second
-  budget. It takes 40 candidates and shows up to 3 knowledge notes first, then up to 4 of
+  budget. Both engines check the current file set and contents before using cached
+  text. A moved, missing, unreadable or changed note may disappear from results until
+  a successful refresh. Recall skips symbolic links and Windows reparse points.
+  Run `python .brain/scripts/recall.py --update` to refresh the current engine manually.
+  Old index files, backups and prior prompts can still contain previous versions.
+  The hook takes 40 candidates and shows up to 3 knowledge notes first, then up to 4 of
   everything else but receipts (tasks, skills, project cards, hub files); skills' `SKILL.md` files are indexed. With
   Ollama: a 0.48 floor on the session's first prompt and 0.52 later (the author's 30-question blind
   set on the same `bge-m3`: 0.58 hid 10 of 21 knowledge targets; noise not measured). A prompt
@@ -142,6 +151,18 @@ for a snap with one line saying so, and still writes the instruction block into 
   value `[Memory: Session]` prints). Once per session, in every harness and folder; `[no-record]`
   in a prompt opts the session out. It names `brain.py receipt --file <json> --harness
   claude|codex|agy`.
+  When a Stop reports background work, the receipt reminder waits until a later idle
+  Stop. Claude can also supply a local transcript path. The hook checks at most the
+  last 8 MiB and 32,768 rows for launches and completion notices in this session.
+  It tracks up to 128 hashed task IDs in `.brain/scripts/.state/receipt_gate/`.
+  Each can defer reminders for up to 24 hours. A zero subagent count does not clear
+  pending shell jobs. Events beyond either scan limit can be missed. A missed launch
+  can cause an early reminder and a missed completion can delay one.
+- **Hook activity** (`doctor.py`): Empty files in `.brain/.state/hook_health/` record
+  the latest successes and failures by timestamp for the Git and receipt hooks.
+  Repeated failures of the same event share one marker. Doctor reports failures for
+  seven days, even if a later call succeeds. A read-only state directory can prevent
+  recording. Check permissions and `.brain/config.json` if a warning appears.
 - **Learning reminder** (same script, same Stop): this session's receipt has a `**Learning**`
   item (the nightly knowledge audit's parser) and no `.md` under `knowledge/concepts/` has an
   mtime since the session's first event, by whatever tool wrote it. Once per session; agy gets it
@@ -171,6 +192,20 @@ for a snap with one line saying so, and still writes the instruction block into 
   the context without waiting; a launch marker and `nightly.lock` stop overlapping starts. Each
   step logs one result to `.brain/.state/nightly.log`. A finished run writes the stamp even if a
   step failed, so the next session does not repeat a partly failed night.
+- **Reaction audit** (`reactions.py`): Marked receipt lines and commit subjects take
+  priority when a period has too much history. If those alone exceed the budget,
+  the audit reports the number omitted, skips the model call and leaves the period
+  incomplete. Later nights can still run. Missing evidence or three consecutive
+  model failures can also leave a period waiting for manual review.
+  From the vault, run `python .brain/scripts/reactions.py list` to see the numbered
+  periods. Preview one with `python .brain/scripts/reactions.py --retry 2 --dry-run`.
+  Keep the preview local because it can contain private text. Restore the original
+  messages and all observed evidence, including any handling commits seen on another
+  branch. Then omit `--dry-run` to retry one batch. Without a number,
+  `--retry` selects the first period. Check `list` again after each batch.
+  A message larger than the entire 80,000-character budget remains pending. Other
+  messages can proceed. Editing a transcript changes its fingerprint, so a retry
+  cannot treat the edited text as the original message.
 - **Update notice** (`updates.py`, from the same session start): never on the network itself. It
   reads `.brain/.state/update-check.json` and, when GitHub's latest release is newer than
   `.brain/VERSION` (written by the installer from the release's `VERSION`), adds one
