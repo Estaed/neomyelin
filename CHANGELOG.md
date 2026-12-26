@@ -19,6 +19,8 @@ tested.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-26
+
 ### Added
 
 - **Hook activity:** `doctor.py` shows recent Git and receipt hook failures. The
