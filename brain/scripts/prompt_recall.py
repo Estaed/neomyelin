@@ -56,6 +56,7 @@ per 5 minutes. A hook error never fails the prompt; it goes to .state/prompt_rec
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -340,9 +341,12 @@ def _words(text: str) -> set[str]:
     return {term for term in recall.terms(text) if not term.endswith('*')}
 
 
-def strict_filter(prompt: str, results: list[dict]) -> list[dict]:
+def strict_filter(prompt: str, results: list[dict], stored: dict | None = None) -> list[dict]:
     """V3's strict per-turn rule over the bm25 index; each kept row's score becomes its weight."""
-    stored = recall._load_index('bm25')['docs']
+    # Search passes the same verified corpus it scored, even if a refresh has since finished.
+    if stored is None:
+        index = recall._load_index('bm25')
+        stored, _, _ = recall._checked_records(index['docs'], recall.documents(recall._vault()))
     vocabularies = {key: {term for chunk in record.get('chunks') or [] for term in chunk.get('tf', {})
                           if not term.endswith('*')}
                     for key, record in stored.items()}
@@ -360,7 +364,9 @@ def strict_filter(prompt: str, results: list[dict]) -> list[dict]:
         weight = sum(math.log((total + 1) / (frequency[term] + 1)) + 1 for term in shared)
         weight = weight / idf_max / math.log(10 + len(words))
         if weight >= STRICT_MIN_WEIGHT:
-            kept.append({**row, 'score': round(weight, 4)})
+            hit = copy.copy(row)  # keep the content hash for the last check before display
+            hit['score'] = round(weight, 4)
+            kept.append(hit)
     kept.sort(key=lambda row: (-row['score'], row['path']))
     return kept
 
@@ -369,17 +375,15 @@ def slots(results: list[dict]) -> list[dict]:
     """The best KNOWLEDGE_SLOTS knowledge notes, then the best OTHER_SLOTS of everything else
     but receipts (tasks, skills, project cards, hub files), each group in the order given. With
     no knowledge note the others still get their slots; receipts alone show nothing."""
-    knowledge = [row for row in results if row['path'].startswith(KNOWLEDGE)]
-    other = [row for row in results if not row['path'].startswith((KNOWLEDGE, RECEIPTS))]
+    knowledge = [row for row in results if recall.scope_key(row['path']).startswith(KNOWLEDGE)]
+    other = [row for row in results if not recall.scope_key(row['path']).startswith((KNOWLEDGE, RECEIPTS))]
     return knowledge[:KNOWLEDGE_SLOTS] + other[:OTHER_SLOTS]
 
 
 def find(prompt: str, first: bool) -> list[dict]:
     """The hits this prompt deserves (see the module docstring); raises recall.RecallError."""
-    engine, results = recall.search(prompt, k=CANDIDATES, refresh=False)
-    if engine == 'bm25':
-        results = strict_filter(prompt, results)
-    elif not first:
+    engine, results = recall.search(prompt, k=CANDIDATES, refresh=False, bm25_filter=strict_filter)
+    if engine == 'ollama' and not first:
         results = [row for row in results if row['score'] >= HIGH_SCORE]
     return slots(results)
 
@@ -387,7 +391,7 @@ def find(prompt: str, first: bool) -> list[dict]:
 def named_skills(prompt: str, vault: Path, everyday: set[str]) -> list[str]:
     """The hub's skills the prompt names: the whole name in any case, not inside a longer word,
     a hyphenated name or a path (`skills/chef/`, `chef.py`); sentence punctuation around it is fine."""
-    return [name for name in skills_hub.hub_skills(vault)
+    return [name for name in recall.skill_names(vault)
             if name.casefold() not in everyday
             and re.search(rf'(?<![\w./\\-]){re.escape(name)}(?![\w/\\-]|\.\w)', prompt, re.IGNORECASE)]
 
@@ -407,10 +411,12 @@ def skill_line(prompt: str, vault: Path, cfg: dict) -> str:
 
 def _stamp(vault: Path, key: str) -> str:
     """A task is live state: its status and due date are read from the file now, not the index."""
-    if not key.startswith('tasks/'):
+    if not recall.is_task(key):
         return ''
+    if recall.linked_path(vault, key):
+        return ' [task]'
     try:
-        head = (vault / key).read_text(encoding='utf-8-sig')[:2000]
+        head = (vault / key).read_text(encoding='utf-8-sig')
     except (OSError, UnicodeError):
         return ' [task]'
     meta = recall._meta(head) or {}
@@ -425,10 +431,16 @@ def _title(hit: dict) -> str:
 
 
 def format_hits(vault: Path, hits: list[dict]) -> str:
-    lines = [HEADER]
-    for hit in hits[:SHOWN]:
-        lines.append(f"- {vault.as_posix()}/{hit['path']} — {_title(hit)}{_stamp(vault, hit['path'])}")
-    text = '\n'.join(lines)
+    # Reading the live task stamps can invalidate earlier previews. Check the slotted
+    # hits together after assembling the lines, before limiting the block to SHOWN.
+    prepared = []
+    for hit in hits:
+        line = f"- {vault.as_posix()}/{hit['path']} — {_title(hit)}{_stamp(vault, hit['path'])}"
+        prepared.append((hit, line))
+    lines = [line for hit, line in prepared if recall.current_hit(vault, hit)]
+    if not lines:
+        return ''
+    text = '\n'.join([HEADER, *lines[:SHOWN]])
     return text if len(text) <= MAX_CONTEXT_CHARS else text[:MAX_CONTEXT_CHARS].rstrip() + ' […]'
 
 
@@ -453,15 +465,14 @@ def context_for(raw: str) -> str:
     prompt = prompt[:PROMPT_MAX_CHARS]
     cfg = config.load()
     vault = config.vault_path(cfg)
-    skill = skill_line(prompt, vault, cfg)  # rides along on every path below
     session_id = payload.get('session_id')
     if len(prompt.strip()) < MIN_PROMPT_CHARS or not isinstance(session_id, str) or not session_id:
-        return skill
+        return skill_line(prompt, vault, cfg)
     cwd = normal_cwd(payload.get('cwd'))
     _cleanup_markers()
     repeated, first = repeat_gate(session_id, prompt, cwd)
     if repeated:
-        return skill
+        return skill_line(prompt, vault, cfg)
     parallel = parallel_note(session_id, cwd, first)
     try:
         background_refresh()
@@ -472,7 +483,9 @@ def context_for(raw: str) -> str:
 
     def search() -> None:
         try:
-            outcome['hits'] = find(prompt, first)
+            hits = find(prompt, first)
+            outcome['skill'] = skill_line(prompt, vault, cfg)
+            outcome['block'] = format_hits(vault, hits)
         except Exception as exc:  # noqa: BLE001 - reported below, never raised into the hook
             outcome['error'] = f'{type(exc).__name__}: {exc}'
 
@@ -480,8 +493,8 @@ def context_for(raw: str) -> str:
     worker.start()
     worker.join(BUDGET_SECONDS)
     lines = []
-    if 'hits' in outcome and outcome['hits']:
-        lines.append(format_hits(vault, outcome['hits']))
+    if outcome.get('block'):
+        lines.append(outcome['block'])
     elif worker.is_alive():
         log_error(f'recall did not finish within {BUDGET_SECONDS:.0f} s (cold Ollama model?)')
         if first:
@@ -494,6 +507,9 @@ def context_for(raw: str) -> str:
         lines.append(EMPTY)
     if parallel:
         lines.append(parallel)
+    skill = outcome.get('skill')
+    if skill is None:  # the search timed out or failed before checking the hub
+        skill = skill_line(prompt, vault, cfg)
     if skill:
         lines.append(skill)
     nonce = os.environ.get(SMOKE_ENV, '').strip()

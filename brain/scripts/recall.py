@@ -56,6 +56,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 import unicodedata
@@ -91,6 +92,7 @@ MIN_SCORE = {'ollama': 0.48, 'bm25': 0.0}
 # context length`). BM25 uses the same chunks, so both engines rank the same passages.
 CHUNK = 700
 OVERLAP = 150
+PREVIEW_CHARS = 200
 # A safety net, not a budget. A first cap of 12 silently left ~87% of long logs unsearchable;
 # hitting this one is reported at the end of the build, never passed over in silence.
 MAX_CHUNKS = 600
@@ -174,17 +176,64 @@ def _meta(raw: str) -> dict | None:
     return meta if isinstance(meta, dict) else None
 
 
+def scope_key(key: str) -> str:
+    """Match Windows vault names case-insensitively, keeping the actual spelling for display."""
+    return key.lower() if os.name == 'nt' else key
+
+
+def is_task(key: str) -> bool:
+    return scope_key(key).startswith('tasks/')
+
+
+def _closed(meta: dict | None) -> bool:
+    return bool(meta) and str(meta.get('status', '')).casefold() in CLOSED_TASK
+
+
 def _task_closed(path: Path) -> bool:
     try:
         meta = _meta(path.read_text(encoding='utf-8-sig'))
     except (OSError, UnicodeError):
         return False  # an unreadable task counts as open; the build reports it unreadable
-    return bool(meta) and str(meta.get('status', '')).casefold() in CLOSED_TASK
+    return _closed(meta)
 
 
 def _skip_dir(name: str, at_root: bool) -> bool:
-    return (name.startswith('.') or name in SKIP_DIRS or bool(ARCHIVE.search(name))
-            or bool(PRIVATE.search(name)) or (at_root and name in ROOT_SKIP_DIRS))
+    key = scope_key(name)
+    return (name.startswith('.') or key in SKIP_DIRS or bool(ARCHIVE.search(name))
+            or bool(PRIVATE.search(name)) or (at_root and key in ROOT_SKIP_DIRS))
+
+
+def _linked(info: os.stat_result) -> bool:
+    # On Windows a junction can look like an ordinary directory even to os.walk.
+    attributes = getattr(info, 'st_file_attributes', 0)
+    return stat.S_ISLNK(info.st_mode) or bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def linked_path(vault: Path, key: str | Path) -> bool:
+    """Check each component from the vault out, before looking beneath it."""
+    path = vault
+    try:
+        for part in Path(key).parts:
+            path = path / part
+            if _linked(path.lstat()):
+                return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def skill_names(vault: Path) -> list[str]:
+    """Use the hub's normal discovery only when its file checks cannot follow links."""
+    hub = skills_hub.hub(vault)
+    if linked_path(vault, hub.relative_to(vault)) or not hub.is_dir():
+        return []
+    folders = [path for path in hub.iterdir() if not path.name.startswith('.')]
+    safe = [path for path in folders if not linked_path(hub, path.name + '/SKILL.md')]
+    if len(safe) != len(folders):
+        return sorted(path.name for path in safe if (path / 'SKILL.md').is_file())
+    return skills_hub.hub_skills(vault)
 
 
 def documents(vault: Path) -> dict[str, Path]:
@@ -192,25 +241,46 @@ def documents(vault: Path) -> dict[str, Path]:
     task's result lives in its receipt, and indexed it would come back as open work. Dot folders
     are skipped except for each skill's SKILL.md in the hub (`.brain/skills/<name>/SKILL.md`)."""
     docs: dict[str, Path] = {}
-    for root, dirs, files in os.walk(vault):
-        at_root = Path(root) == vault
-        dirs[:] = sorted(name for name in dirs if not _skip_dir(name, at_root))
-        for name in sorted(files):
-            if not name.casefold().endswith('.md'):
+    pending = [vault]
+    while pending:
+        root = pending.pop()
+        at_root = root == vault
+        if not at_root and linked_path(vault, root.relative_to(vault)):
+            continue
+        try:
+            with os.scandir(root) as entries:
+                children = sorted(entries, key=lambda entry: entry.name)
+        except OSError:
+            continue
+        dirs = []
+        for entry in children:
+            name = entry.name
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if _linked(info):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                if not _skip_dir(name, at_root):
+                    dirs.append(root / name)
+                continue
+            if not stat.S_ISREG(info.st_mode) or not name.casefold().endswith('.md'):
                 continue
             if at_root and name.casefold() in INSTRUCTION_FILES:
                 continue
-            path = Path(root) / name
+            path = root / name
             key = path.relative_to(vault).as_posix()
-            if key in SKIP_KEYS:
+            if scope_key(key) in SKIP_KEYS:
                 continue
-            if key.startswith('tasks/') and _task_closed(path):
+            if is_task(key) and (linked_path(vault, key) or _task_closed(path)):
                 continue
             docs[key] = path
+        pending.extend(reversed(dirs))
     try:
-        skills = skills_hub.hub_skills(vault)
+        skills = skill_names(vault)
     except OSError:
-        skills = []  # an unreadable hub is skipped like any unreadable folder above (os.walk)
+        skills = []  # an unreadable hub is skipped like any unreadable folder above
     for name in skills:
         path = skills_hub.hub(vault) / name / 'SKILL.md'
         docs[path.relative_to(vault).as_posix()] = path
@@ -229,7 +299,7 @@ def _body(key: str, raw: str) -> str:
     """Searchable body. A task's title and next step sit in its metadata; without them the
     task could not be found by its own name, so they lead the body."""
     body = _strip_frontmatter(raw)
-    meta = _meta(raw) if key.startswith('tasks/') else None
+    meta = _meta(raw) if is_task(key) else None
     if meta:
         head = ' — '.join(str(meta[k]) for k in ('title', 'next_action') if meta.get(k))
         body = f'{head}\n\n{body}'.strip()
@@ -270,7 +340,7 @@ def _label(key: str, raw: str) -> str:
     the file name; plus the folder, since one topic can sit in several folders and which one
     is canonical matters. Aliases ride along: frontmatter is not embedded, so without them a
     note was never found by its short or older name."""
-    title = str((_meta(raw) or {}).get('title') or '') if key.startswith('tasks/') else ''
+    title = str((_meta(raw) or {}).get('title') or '') if is_task(key) else ''
     for line in ([] if title else raw.splitlines()[:20]):
         if line.startswith('title:'):
             title = line.split(':', 1)[1].strip().strip('"').strip("'")
@@ -304,12 +374,32 @@ def _historical(raw: str) -> bool:
     return any(line.strip() in HISTORICAL for line in raw.splitlines()[:20])
 
 
-def _summary(vault: Path, key: str) -> str | None:
+def _verified_text(vault: Path, key: str, digest: str | None) -> str | None:
+    """Recheck one discovered document without walking the vault again. Its key fixes its
+    folder scope, and its bytes must still be the ones we scored."""
+    if linked_path(vault, key):
+        return None
+    try:
+        path = vault / key
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        data = path.read_bytes()
+        if digest is not None and digest != hashlib.sha256(data).hexdigest():
+            return None
+        raw = data.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
+    except (OSError, UnicodeError):
+        return None
+    meta = _meta(raw) or {}
+    if meta.get('generated') is True or (is_task(key) and _closed(meta)):
+        return None
+    return raw
+
+
+def _summary(vault: Path, key: str, record: dict | None = None, text: str = '') -> str | None:
     """First paragraph of the note, as the preview a reader needs to judge a hit. A leading
     `> History` line (the note recalling a retired mechanism) is not the summary."""
-    try:
-        raw = (vault / key).read_text(encoding='utf-8-sig')
-    except (OSError, UnicodeError):
+    raw = _verified_text(vault, key, record['hash'] if record is not None else None)
+    if raw is None:
         return None
     lines = _body(key, raw).splitlines()
     start = 0
@@ -324,7 +414,7 @@ def _summary(vault: Path, key: str) -> str | None:
     summary = re.sub(r'\s+', ' ', ' '.join(paragraph)).strip()[:400]
     if summary and _historical(raw):
         return f'(historical) {summary}'
-    return summary or None
+    return summary or (_content_preview(record, text) if record is not None else None)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -382,12 +472,12 @@ def _embed(texts: list[str]) -> list[list[float]]:
 def _chunks(engine: str, label: str, pieces: list[str]) -> list[dict]:
     texts = [f'{label}\n\n{piece}' for piece in pieces]
     if engine == 'ollama':
-        return [{'text': piece[:200], 'v': [round(x, 6) for x in vector]}
+        return [{'text': piece[:PREVIEW_CHARS], 'v': [round(x, 6) for x in vector]}
                 for piece, vector in zip(pieces, _embed(texts))]
     out = []
     for piece, text in zip(pieces, texts):
         words = terms(text)
-        out.append({'text': piece[:200], 'tf': dict(Counter(words)), 'len': len(words)})
+        out.append({'text': piece[:PREVIEW_CHARS], 'tf': dict(Counter(words)), 'len': len(words)})
     return out
 
 
@@ -454,31 +544,81 @@ def _save_index(engine: str, index: dict) -> None:
     os.replace(temporary, path)
 
 
-def _rechunk_due(record: dict, data: bytes) -> bool:
-    """The note's record predates SCHEME and the note has symptom lines, so its index holds them
-    joined in one chunk only. Without symptom lines the earlier chunks are SCHEME's already."""
-    if record.get('scheme') == SCHEME:
+def _rechunk_due(key: str, record: dict, data: bytes) -> bool:
+    """Older chunks may lack individual symptom lines or a Windows task's searchable metadata."""
+    # Earlier Windows builds indexed Tasks/ as plain notes, omitting the title and next step.
+    plain_task = is_task(key) and key.partition('/')[0] != 'tasks' and 'task_hash' not in record
+    if not plain_task and record.get('scheme') == SCHEME:
         return False
     try:
-        return bool(symptom_lines(data.decode('utf-8-sig')))
+        raw = data.decode('utf-8-sig')
     except UnicodeDecodeError:
         return False
+    if plain_task and _body(key, raw) and (_meta(raw) or {}).get('generated') is not True:
+        return True
+    return record.get('scheme') != SCHEME and bool(symptom_lines(raw))
 
 
-def staleness(stored: dict, docs: dict[str, Path]) -> tuple[int, int]:
-    """(changed, new or due a re-chunk; removed) documents. Hashes only, no embedding, so it runs
-    on every query: a stale index raises no error, it just answers from the past, and a wrong
-    answer that looks trustworthy is worse than an error."""
+def _task_hash(key: str, raw: str) -> str:
+    """Cover all searchable text, including everything past a chunk's cached preview."""
+    content = [_label(key, raw), _body(key, raw), symptom_lines(raw)]
+    return hashlib.sha256(json.dumps(content, ensure_ascii=False).encode('utf-8')).hexdigest()
+
+
+def _needs_task_hash(key: str, record: dict) -> bool:
+    return is_task(key) and bool(record.get('chunks')) and 'task_hash' not in record
+
+
+def _same_task_content(key: str, record: dict, data: bytes) -> bool:
+    """An open task's status or due date can change without changing its searchable text."""
+    try:
+        raw = data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return False
+    meta = _meta(raw)
+    if not meta or meta.get('generated') is True or _closed(meta):
+        return False
+    if 'task_hash' in record:
+        return record['task_hash'] == _task_hash(key, raw)
+    # Older indexes can only prove identity when every piece fits in full.
+    pieces = [_body(key, raw)] + symptom_pieces(symptom_lines(raw))
+    return (all(len(piece) < PREVIEW_CHARS for piece in pieces)
+            and record.get('label') == _label(key, raw)
+            and [chunk['text'] for chunk in record.get('chunks', [])] == pieces)
+
+
+def _checked_records(stored: dict, docs: dict[str, Path]) -> tuple[dict, int, int]:
+    """Check scope and content in the same pass that counts stale records. An older chunk
+    layout is still usable while a refresh runs, as long as the file itself is unchanged."""
+    eligible = {}
     changed = 0
     for key, path in docs.items():
+        # Keys use vault-relative POSIX paths. Recheck from their root in case a directory
+        # was swapped after discovery, without resolving the path through the new link.
+        if linked_path(path.parents[key.count('/')], key):
+            changed += key in stored
+            continue
         try:
             data = path.read_bytes()
         except OSError:
+            changed += key in stored
             continue
-        record = stored.get(key, {})
-        if record.get('hash') != hashlib.sha256(data).hexdigest() or _rechunk_due(record, data):
+        record = stored.get(key)
+        digest = hashlib.sha256(data).hexdigest()
+        if record and record.get('hash') == digest:
+            eligible[key] = record
+            changed += _rechunk_due(key, record, data) or _needs_task_hash(key, record)
+        else:
             changed += 1
+            if record and is_task(key) and _same_task_content(key, record, data):
+                eligible[key] = {**record, 'hash': digest}
     removed = sum(1 for key in stored if key not in docs)
+    return eligible, changed, removed
+
+
+def staleness(stored: dict, docs: dict[str, Path]) -> tuple[int, int]:
+    """(changed, new or due a re-chunk; removed) documents."""
+    _, changed, removed = _checked_records(stored, docs)
     return changed, removed
 
 
@@ -499,9 +639,14 @@ def build(engine: str, full: bool = False, log=lambda line: None) -> dict:
     unreadable: list[str] = []
     try:
         for order, (key, path) in enumerate(docs.items(), start=1):
+            # Embedding earlier notes can take minutes after documents() ran.
+            if linked_path(vault, key):
+                stored.pop(key, None)
+                continue
             try:
                 data = path.read_bytes()
             except OSError:
+                stored.pop(key, None)
                 unreadable.append(key)
                 continue
             # Hash the RAW bytes, as staleness() does. Hashing decoded text here would never match
@@ -509,14 +654,15 @@ def build(engine: str, full: bool = False, log=lambda line: None) -> dict:
             digest = hashlib.sha256(data).hexdigest()
             record = stored.get(key)
             unchanged = bool(record) and record.get('hash') == digest
-            if unchanged and not _rechunk_due(record, data):
+            if unchanged and not _rechunk_due(key, record, data):
                 # Its chunks are SCHEME's: an earlier release's record of a note without symptom
                 # lines is only marked, never re-embedded.
                 record['scheme'] = SCHEME
+                if _needs_task_hash(key, record):
+                    record['task_hash'] = _task_hash(key, data.decode('utf-8-sig'))
                 continue
             # New, changed, or unchanged but written before SCHEME with symptom lines (re-chunked).
-            # Until this run saves, every query reads the index file as it was (_save_index
-            # replaces it whole, at the end): answered from the old chunks, never "index empty".
+            # Until this run saves, queries can still use the old chunks of unchanged files.
             try:
                 raw = data.decode('utf-8-sig')
             except UnicodeDecodeError:
@@ -525,8 +671,12 @@ def build(engine: str, full: bool = False, log=lambda line: None) -> dict:
                 stored[key] = {'hash': digest, 'label': key, 'chunks': [], 'scheme': SCHEME}
                 unreadable.append(key)
                 continue
+            meta = _meta(raw) or {}
+            if is_task(key) and _closed(meta):
+                stored.pop(key, None)
+                continue
             body = _body(key, raw)
-            if not body or (_meta(raw) or {}).get('generated') is True:
+            if not body or meta.get('generated') is True:
                 stored[key] = {'hash': digest, 'label': key, 'chunks': [], 'scheme': SCHEME}
                 continue
             pieces, clipped = _split(body)
@@ -554,6 +704,8 @@ def build(engine: str, full: bool = False, log=lambda line: None) -> dict:
             # it matched queries on surface words. The preview stays the raw text.
             stored[key] = {'hash': digest, 'label': label, 'chunks': _chunks(engine, label, pieces),
                            'scheme': SCHEME}
+            if is_task(key):
+                stored[key]['task_hash'] = _task_hash(key, raw)
             changed += 1
             rechunked += unchanged
             written += len(pieces)
@@ -602,30 +754,65 @@ def choose_engine() -> tuple[str, str]:
     return 'bm25', f'Ollama with {EMBEDDER} not reachable at {OLLAMA_URL}'
 
 
+class _Hit(dict):
+    """Carry the verified hash through prompt formatting without adding it to the JSON."""
+
+    def __init__(self, score: float, key: str, preview: str, digest: str):
+        super().__init__(score=round(score, 4), path=key, preview=preview)
+        self.digest = digest
+
+
+def current_hit(vault: Path, hit: dict) -> bool:
+    if not isinstance(hit, _Hit):  # caller-supplied display rows have no indexed content
+        return not linked_path(vault, hit['path'])
+    return _verified_text(vault, hit['path'], hit.digest) is not None
+
+
 def _search_with(engine: str, query: str, k: int, min_score: float | None, refresh: bool,
-                 log) -> list[dict]:
+                 log, bm25_filter=None) -> list[dict]:
     vault = _vault()
     stored = _load_index(engine)['docs']
-    changed, removed = staleness(stored, documents(vault))
+    eligible, changed, removed = _checked_records(stored, documents(vault))
     if changed or removed or not stored:
         if refresh:
             summary = build(engine, log=log)
             if summary['truncated'] or summary['unreadable']:
                 for line in build_report(summary)[1:]:
                     log(line)
-            stored = _load_index(engine)['docs']
+            eligible, _, _ = _checked_records(_load_index(engine)['docs'], documents(vault))
         elif not stored:
             raise RecallError('index empty: run `python .brain/scripts/recall.py --update`')
         else:
             log(f'[stale index] {changed} notes changed or new, {removed} removed — these results are OLD. '
                 'Refresh: python .brain/scripts/recall.py --update')
-    scored = _semantic(query, stored) if engine == 'ollama' else _bm25(query, stored)
+    scored = _semantic(query, eligible) if engine == 'ollama' else _bm25(query, eligible)
     floor = MIN_SCORE[engine] if min_score is None else min_score
     scored = [row for row in scored if row[0] > 0 and row[0] >= floor]
     scored.sort(key=lambda row: (-row[0], row[1]))
-    return [{'score': round(score, 4), 'path': key,
-             'preview': _summary(vault, key) or _content_preview(stored[key], text)}
-            for score, key, text in scored[:k]]
+    remaining = iter(scored)
+    candidates = []
+    while True:
+        while len(candidates) < k:
+            try:
+                score, key, text = next(remaining)
+            except StopIteration:
+                break
+            preview = _summary(vault, key, eligible[key], text)
+            if preview is None:
+                del eligible[key]
+                continue
+            candidates.append(_Hit(score, key, preview, eligible[key]['hash']))
+        results = candidates
+        if engine == 'bm25' and bm25_filter is not None:
+            results = bm25_filter(query, candidates, eligible)
+        # Later previews and filtering take time. Check even candidates the filter dropped:
+        # their words may have affected strict BM25. Refill from the existing ranking.
+        revoked = {hit['path'] for hit in candidates if not current_hit(vault, hit)}
+        if not revoked:
+            return results
+        for key in revoked:
+            del eligible[key]
+        candidates = [hit for hit in candidates if hit['path'] not in revoked]
 
 
 def _content_preview(record: dict, text: str) -> str:
@@ -639,17 +826,18 @@ def _content_preview(record: dict, text: str) -> str:
 
 
 def search(query: str, k: int = 5, min_score: float | None = None, refresh: bool = True,
-           log=lambda line: None) -> tuple[str, list[dict]]:
-    """(engine used, results). Raises RecallError; prints nothing itself (hooks call this)."""
+           log=lambda line: None, bm25_filter=None) -> tuple[str, list[dict]]:
+    """(engine used, results). An optional BM25 filter receives the query, top candidates and
+    the same verified records used for scoring. Raises RecallError; prints nothing itself."""
     engine, why = choose_engine()
     log(f'[recall] engine: {engine} ({why})')
     try:
-        return engine, _search_with(engine, query, k, min_score, refresh, log)
+        return engine, _search_with(engine, query, k, min_score, refresh, log, bm25_filter)
     except RecallError as exc:
         if engine != 'ollama' or forced_engine():
             raise
         log(f'[recall] ollama failed ({exc}); answering with bm25')
-        return 'bm25', _search_with('bm25', query, k, min_score, refresh, log)
+        return 'bm25', _search_with('bm25', query, k, min_score, refresh, log, bm25_filter)
 
 
 def warm() -> int:
