@@ -993,6 +993,10 @@ def install(vault: Path, given_config: Path | None, home: Path, given: dict | No
         raise ValueError(f'--adopt-skills works on the user-level skill folders, and this vault installs '
                          f'with {describe(choices)}; pass --scope user --skills with it. Nothing was written.')
     cfg = {**cfg, config.INSTALL_KEY: choices}
+    # A worker inherits the session's home. Never redirect a custom-home install there.
+    cfg.pop('custom_home', None)
+    if home.resolve() != Path.home().resolve():
+        cfg['custom_home'] = True
     plans, skipped = [], []
     for name in cfg['harnesses']:
         cli = render_hooks.CLIS[name]
@@ -1021,6 +1025,8 @@ def install(vault: Path, given_config: Path | None, home: Path, given: dict | No
             skipped.append(f"  {harness} hooks at {other} scope: not checked for this vault's entries ({exc})")
             continue
         if desired != current:
+            if harness == 'codex' and os.environ.get('NEOMYELIN_AUTO_INSTALL') == '1':
+                raise ValueError(updates.CODEX_APPROVAL)
             cleanups.append((path, desired, raw, f"  {harness} hooks: this vault's entries removed from "
                                                  f'{path} (its hooks are at {scope} scope)'))
     if given.get('statusline') is False:
@@ -1034,6 +1040,10 @@ def install(vault: Path, given_config: Path | None, home: Path, given: dict | No
             if current is not None and _runs_our_statusline(current, vault):
                 cleanups.append((path, {key: value for key, value in current.items() if key != 'statusLine'},
                                  path.read_bytes(), f'  Claude status line: removed from {path} (--no-statusline)'))
+    # A changed SessionStart registration can also silence the notice to approve it.
+    if os.environ.get('NEOMYELIN_AUTO_INSTALL') == '1' and any(
+            plan.harness == 'codex' and not plan.file_unchanged() for plan in plans):
+        raise ValueError(updates.CODEX_APPROVAL)
     layout = plan_layout(vault, cfg, companion)  # raises before any write
     targets, instructions_status = [], ''
     if not instructions:

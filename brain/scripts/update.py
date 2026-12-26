@@ -462,13 +462,15 @@ def snapshot(paths: list[Path]) -> dict[Path, bytes | None]:
     return found
 
 
-def run_installer(install_py: Path, vault: Path, home: Path | None) -> tuple[int | None, str, str]:
+def run_installer(install_py: Path, vault: Path, home: Path | None, automatic: bool = False) -> tuple[int | None, str, str]:
     """(exit code or None when it could not finish, its report, its error output)."""
     command = [sys.executable, str(install_py), '--vault', str(vault)]
     if home is not None:
         command += ['--home', str(home)]
     env = {**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8', 'PYTHONDONTWRITEBYTECODE': '1'}
     try:
+        if automatic:
+            env['NEOMYELIN_AUTO_INSTALL'] = '1'
         result = subprocess.run(command, cwd=install_py.parent, env=env, stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, encoding='utf-8', errors='replace',
                                 timeout=INSTALL_LIMIT)
@@ -562,6 +564,32 @@ def _vault(given: Path | None) -> tuple[Path, dict]:
 
 def update(args: argparse.Namespace, latest, fetch) -> int:
     vault, cfg = _vault(args.vault)
+    if args.check:
+        return _run(args, latest, fetch, vault, cfg)
+    # A crash releases the lock too. Never leave a file behind on a refused update.
+    try:
+        if os.name == 'nt':
+            descriptor = os.open(vault / '.brain' / 'update.lock',
+                                 os.O_CREAT | os.O_EXCL | os.O_TEMPORARY | os.O_WRONLY)
+        else:
+            import fcntl
+            descriptor = os.open(vault / '.brain', os.O_RDONLY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(descriptor)
+                raise
+    except (FileExistsError, BlockingIOError):
+        raise Stop('another update is already running for this vault') from None
+    except OSError as exc:
+        raise Stop(f'cannot lock this vault for updating: {exc}') from None
+    try:
+        return _run(args, latest, fetch, vault, cfg)
+    finally:
+        os.close(descriptor)
+
+
+def _run(args: argparse.Namespace, latest, fetch, vault: Path, cfg: dict) -> int:
     home = args.home.expanduser().resolve() if args.home else None
     installed = updates.installed_version(vault)
     if installed is None:
@@ -633,7 +661,10 @@ def update(args: argparse.Namespace, latest, fetch) -> int:
                   'and every entry passed the checks.')
             before = snapshot(hook_files)
             unsettled = True
-            code, report, errors = run_installer(folder / 'install.py', vault, home)
+            if args.automatic:
+                code, report, errors = run_installer(folder / 'install.py', vault, home, True)
+            else:
+                code, report, errors = run_installer(folder / 'install.py', vault, home)
             after = snapshot(hook_files)
             now = updates.installed_version(vault)
             failed = code != 0 or now != version
@@ -690,7 +721,7 @@ def update(args: argparse.Namespace, latest, fetch) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None, *, latest=None, fetch=None) -> int:
+def main(argv: list[str] | None = None, *, latest=None, fetch=None, automatic=False) -> int:
     """`latest` () -> (version, tag) and `fetch` (url, limit) -> bytes replace the network (tests)."""
     config.force_utf8()
     parser = argparse.ArgumentParser(description=__doc__,
@@ -705,6 +736,7 @@ def main(argv: list[str] | None = None, *, latest=None, fetch=None) -> int:
     parser.add_argument('--home', type=Path, default=None,
                         help="Passed to the installer: replaces the user's home for every harness file.")
     args = parser.parse_args(argv)
+    args.automatic = automatic
     try:
         return update(args, latest or latest_release, fetch or download)
     except Stop as exc:

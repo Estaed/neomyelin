@@ -838,8 +838,8 @@ def _start_nightly(cfg: dict, warnings: list[str]) -> None:
 
 
 def _update_notice(cfg: dict, start: bool) -> tuple[str, str]:
-    """(`[Memory: Update]`, the user's message) when a newer release is cached and not told
-    today; starts the detached check when one is due (updates.py). Reads vault files only, never
+    """(`[Memory: Update]`, the user's message) for a release or update result.
+    Starts the detached worker when due (updates.py). Reads vault files only, never
     the network."""
     import updates  # noqa: PLC0415 - a layout without it costs this line only
     return updates.session_notice(cfg, start=start)

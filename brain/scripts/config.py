@@ -20,7 +20,7 @@ in the vault names each one there without a card in PROJECTS. Optional `everyday
 of skill names) replaces EVERYDAY_SKILLS: the skills whose names are everyday words, which never
 get the per-prompt `[Skill]` line. Optional `update_notice` (default true): false stops the
 background release check and the `[Memory: Update]` line (updates.py); so does the environment
-variable UPDATE_NOTICE_ENV set to `off`. `install` (INSTALL_KEY) is written by install.py: the
+variable UPDATE_NOTICE_ENV set to `off`. Set `auto_update` to false for notices only. `install` (INSTALL_KEY) is written by install.py: the
 choices of the install (scope, skills, instructions, statusline, and the Python the hooks run
 with), which a later run with no flags repeats. `NEOMYELIN_CONFIG` points at another config file
 (tests).
@@ -62,6 +62,7 @@ EVERYDAY_SKILLS = ('limit', 'readme', 'research')
 RELEASE_REPO = 'Estaed/neomyelin'
 # The update notice's off switches: this config key set to false, or this variable set to
 # off/0/false/no. Off means no check and no line.
+AUTO_UPDATE_KEY = 'auto_update'
 UPDATE_NOTICE_KEY = 'update_notice'
 UPDATE_NOTICE_ENV = 'NEOMYELIN_UPDATE_NOTICE'
 # install.py's record of how this vault was installed: {"scope": "user"|"project", "skills": bool,

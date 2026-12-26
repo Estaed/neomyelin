@@ -19,6 +19,12 @@ tested.
 
 ## [Unreleased]
 
+### Added
+
+- **Automatic updates:** Session start installs compatible stable releases in the background.
+  The next session reports the result. Major upgrades and changes to Codex hook registration
+  wait for a manual update. Set `"auto_update": false` for notices only.
+
 ## [1.7.0] - 2026-12-26
 
 ### Added

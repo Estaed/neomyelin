@@ -5,6 +5,9 @@ for their vault: usually a new, empty folder, or a notes folder they already kee
 steps in order. Ask the user only where a step says so; do everything else yourself and say in one
 line what you are doing. Stop and report if a check fails; never guess past it.
 
+Tell the user that session start automatically downloads and runs compatible stable NeoMyelin
+updates from GitHub. For notices only, include `"auto_update": false` in their config.
+
 ## 1. Check what is there
 
 1. Say in one line whether the current folder is empty. If it holds files, nothing in it is
@@ -192,7 +195,8 @@ this exact folder (not a folder above it, or Obsidian sees the vault as one of i
 
 ## Updating
 
-From the vault, run (Windows; `python3` in place of `py -3` on macOS and Linux):
+When updating an older vault, tell the user about the new default and how to opt out below.
+For a manual update from the vault, run (Windows; `python3` in place of `py -3` on macOS and Linux):
 
 ```
 py -3 .brain/scripts/update.py
@@ -227,16 +231,23 @@ then it is kept, named, and theirs. A step a release needs on the vault's data r
 
 **How the user hears of a new release.** The installer records the release's version in
 `.brain/VERSION`. At most once a day a session start asks GitHub, in the background, for the
-latest NeoMyelin release and keeps only its version number and page; the session never waits for
-it. When that release is newer, a following session starts with a short notice naming it and the
+latest stable release. The session never waits. For a newer release within the current major
+version, the worker downloads the ZIP and checksum and runs the same verified installer described
+above. The next session reports success once or offers a manual retry after failure. An update that would
+change Codex hook registration waits for a manual update so the existing hook can still notify
+you. Approve changed hooks with `/hooks` in Codex.
+
+Set `"auto_update": false` in `.brain/config.json` for notices only. Major upgrades, custom
+`--home` installs and vaults without recorded install choices also require a manual update.
+For these, a following session starts with a short notice naming the release and the
 link to its release notes, at every session start until the vault is updated: Claude Code and
 Codex show it themselves, and the assistant's first reply says it in one sentence too (under agy
 only the reply does). Asked to update, the assistant runs `update.py` as above. An install from a copy without a `VERSION`
 file (a clone of the development repository) records no version and never shows the notice.
 
 To turn the notice off, add `"update_notice": false` to the vault's `.brain/config.json`, or set
-the environment variable `NEOMYELIN_UPDATE_NOTICE=off`. Either one stops the check as well as the
-notice; remove it to turn the notice back on.
+the environment variable `NEOMYELIN_UPDATE_NOTICE=off`. Either one stops automatic installation, checks and
+notices; remove it to turn the notice back on.
 
 ## Uninstalling
 

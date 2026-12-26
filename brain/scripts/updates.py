@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tell the user, at every session start until they update, when a newer NeoMyelin release is out.
+"""Check for stable NeoMyelin releases and install compatible updates in the background.
 
 Session start (memory_context.py) calls `session_notice`, which reads files in the vault and never
 the network. It returns one `[Memory: Update]` line for the model, which tells it to open its first
@@ -14,13 +14,13 @@ hold:
 - the cached latest release (`.brain/.state/update-check.json`) is newer, compared as numbers
   x.y.z, and fresh: the last check worked and was made within FRESH.
 
-It comes at every session start until the vault runs that version or a newer one: once a day was
-easy to miss or put off (the owner's call, 2026-11-30).
+The worker runs update.py for a newer release within the same major version unless auto_update
+is false. The next session reports success once. Manual updates and failures keep a notice.
 
-When a check is due, session start starts `updates.py --check` detached (no console window,
+When a check is due, session start starts `updates.py --auto` or `--check` detached (no console window,
 NEOMYELIN_INVOKED_BY set) and returns at once. That process makes one request to GitHub's
-latest-release API for config.RELEASE_REPO (conditional on the cached ETag), writes the cache
-atomically and is ended after WORKER_LIMIT seconds whatever happens. Due: a day after a check that
+latest-release API for config.RELEASE_REPO (conditional for notices only), writes the cache
+atomically and limits the lookup to WORKER_LIMIT seconds. Due: a day after a check that
 worked; after a failure 1 hour, 6 hours, then a day (longer when GitHub sends Retry-After). An
 exclusive claim file lets only one of several sessions starting together start it.
 
@@ -30,6 +30,8 @@ and every other field are dropped before the cache is written, so none of them r
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import datetime as dt
 import email.utils
 import http.client
@@ -58,6 +60,8 @@ API = f'https://{API_HOST}/repos/{config.RELEASE_REPO}/releases/latest'
 PAGE = f'https://github.com/{config.RELEASE_REPO}/releases/tag/'
 GUIDE = f'https://raw.githubusercontent.com/{config.RELEASE_REPO}/main/INSTALL.md'
 VERSION_FILE = 'VERSION'           # in .brain/, written by install.py
+CODEX_APPROVAL = 'Codex hook approval required. Run the update manually.'
+RESULT = 'auto-update.json'
 CACHE = 'update-check.json'        # in .brain/.state/, written only by the check
 CLAIM = 'update-check.claim'       # in .brain/.state/, while a check runs
 INVOKED_ENV = 'NEOMYELIN_INVOKED_BY'  # memory_context.INVOKED_ENV: the layer's own processes
@@ -228,14 +232,58 @@ def release(vault: Path) -> None:
         pass
 
 
-def start_check(vault: Path) -> None:
-    """`updates.py --check` detached: the session start does not wait for it."""
+def automatic(cfg: dict, vault: Path) -> bool:
+    if (cfg.get(config.AUTO_UPDATE_KEY, True) is not True or cfg.get('custom_home')
+            or config.vault_path(cfg) != vault
+            or SCRIPT_DIR != vault / '.brain' / 'scripts'):
+        return False
+    try:
+        config.check_install(cfg.get(config.INSTALL_KEY))
+    except config.ConfigError:
+        return False
+    return True
+
+
+def start_check(vault: Path, auto: bool) -> None:
+    """The session never waits for the worker."""
+    mode = '--auto' if auto else '--check'
     env = {**os.environ, INVOKED_ENV: 'updates', 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'}
     flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--check', '--vault', str(vault)],
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), mode, '--vault', str(vault)],
                      cwd=SCRIPT_DIR, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, close_fds=True, creationflags=flags,
                      start_new_session=os.name != 'nt')
+
+
+def result_notice(vault: Path, installed: str, latest: dict | None, consume: bool) -> tuple[str, str]:
+    path = state_dir(vault) / RESULT
+    try:
+        with path.open('rb') as handle:
+            result = json.loads(handle.read(MAX_FILE).decode('utf-8'))
+        if not isinstance(result, dict) or not parse_version(result.get('version')):
+            return '', ''
+        version = result['version']
+        if installed == version and result.get('ok') is True:
+            message = f'NeoMyelin updated automatically to {version}.'
+            if result.get('hooks') is True:
+                message += ' Run /hooks in Codex to approve the changed hooks.'
+            if consume:
+                path.unlink()
+        elif not latest or latest['version'] != version:
+            return '', ''
+        elif result.get('approval') is True:
+            message = (f'NeoMyelin {version} changes Codex hooks. Say "update" to install it, '
+                       'then approve the changes with /hooks in Codex.')
+        elif result.get('ok') is None and 0 <= time.time() - path.stat().st_mtime < 1800:
+            message = f'NeoMyelin is updating to {version} in the background.'
+        elif result.get('ok') is not True:
+            message = (f'NeoMyelin automatic update to {version} failed. '
+                       'Say "update" to retry and see the installer report.')
+        else:
+            return '', ''
+    except (OSError, ValueError, RecursionError):
+        return '', ''
+    return (f"[Memory: Update] Open your first reply with this in the user's language: {message}", message)
 
 
 def session_notice(cfg: dict, now: float | None = None, start: bool = True) -> tuple[str, str]:
@@ -252,11 +300,15 @@ def session_notice(cfg: dict, now: float | None = None, start: bool = True) -> t
     cache = read_cache(vault)
     latest = newer(cache, installed, now)
     text = (notice_line(vault, installed, latest), user_message(installed, latest)) if latest else ('', '')
-    if start and not os.environ.get(INVOKED_ENV) and due(cache, now) and claim(vault):
+    active = start and not os.environ.get(INVOKED_ENV)
+    result = result_notice(vault, installed, latest, active)
+    if result[0]:
+        text = result
+    if active and due(cache, now) and claim(vault):
         # Another session's check may have finished between the read above and the claim.
         if due(read_cache(vault), now):
             try:
-                start_check(vault)
+                start_check(vault, automatic(cfg, vault))
                 return text
             except OSError:
                 pass
@@ -359,7 +411,7 @@ def fetch_latest(etag: str | None = None) -> tuple[dict | None, str | None]:
     return parse_release(data), _etag(new_etag)
 
 
-def write_cache(vault: Path, value: dict) -> None:
+def write_cache(vault: Path, value: dict, filename: str = CACHE) -> None:
     """Atomically: a session reading at the same moment sees the old file or the new one, whole."""
     state = state_dir(vault)
     state.mkdir(parents=True, exist_ok=True)
@@ -372,7 +424,7 @@ def write_cache(vault: Path, value: dict) -> None:
             os.fsync(out.fileno())
         for attempt in range(5):
             try:
-                os.replace(temporary, state / CACHE)
+                os.replace(temporary, state / filename)
                 break
             except PermissionError:  # Windows: a session start is reading it this moment
                 if attempt == 4:
@@ -427,16 +479,47 @@ def give_up(vault: Path) -> None:
     release(vault)
 
 
+def apply_release(vault: Path, value: dict) -> int:
+    """Use the manual updater's package checks, installer, lock and version verification."""
+    installed = installed_version(vault)
+    latest = newer(value, installed, time.time()) if installed else None
+    if not latest or parse_version(latest['version'])[0] != parse_version(installed)[0]:
+        return 0
+    cfg = config.load(vault / '.brain' / 'config.json')
+    if not enabled(cfg) or not automatic(cfg, vault):
+        return 0
+    import update
+    version = latest['version']
+    tag = latest['url'][len(PAGE):]
+    output = io.StringIO()
+    result = {'version': version, 'ok': None}
+    write_cache(vault, result, RESULT)
+    code = 1
+    try:
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            code = update.main(['--vault', str(vault)], latest=lambda: (version, tag), automatic=True)
+    finally:
+        result['ok'] = code == 0 and installed_version(vault) == version
+        result['approval'] = CODEX_APPROVAL in output.getvalue()
+        result['hooks'] = 'Codex: NeoMyelin' in output.getvalue()
+        write_cache(vault, result, RESULT)
+    print(output.getvalue(), end='')
+    return 0 if result['ok'] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     config.force_utf8()
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--check', action='store_true',
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--auto', action='store_true',
+                        help='Check and apply compatible updates according to the vault settings.')
+    mode.add_argument('--check', action='store_true',
                         help='Ask GitHub for the latest release now and write the cache '
                              '(session start runs this in the background when a check is due).')
     parser.add_argument('--vault', type=Path, help='The vault; default: the one in .brain/config.json.')
     args = parser.parse_args(argv)
-    if not args.check:
+    if not (args.check or args.auto):
         parser.print_usage(sys.stderr)
         return 2
     try:
@@ -456,9 +539,22 @@ def main(argv: list[str] | None = None) -> int:
     watchdog.daemon = True
     watchdog.start()
     try:
-        value = refresh(vault)
+        try:
+            if args.auto:
+                cfg = config.load(vault / '.brain' / 'config.json')
+                if not enabled(cfg):
+                    return 0
+            # A local cache can trigger a notice, but never select code to execute.
+            value = refresh(vault, fetch=lambda _: fetch_latest(None)) if args.auto else refresh(vault)
+        finally:
+            watchdog.cancel()
+            watchdog.join()
+        if args.auto and 'error' not in value:
+            return apply_release(vault, value)
+    except (config.ConfigError, OSError) as exc:
+        print(f'updates.py: {exc}', file=sys.stderr)
+        return 1
     finally:
-        watchdog.cancel()
         release(vault)
     after = dt.datetime.fromtimestamp(value['next_check_at']).astimezone().strftime('%Y-%m-%d %H:%M')
     if 'error' in value:

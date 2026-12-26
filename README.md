@@ -120,8 +120,9 @@ Nothing leaves your machine except the model calls your own client makes, and th
 status line asks it too, at most every five minutes), `codex app-server` for Codex's reset
 credits, and `agy -p /usage`, which asks Antigravity's servers for your quota without a model
 turn; and once a day at most, a background check asks GitHub which NeoMyelin release is the
-latest, so the session can tell you when a new one is out (`"update_notice": false` in
-`.brain/config.json` or `NEOMYELIN_UPDATE_NOTICE=off` turns it off).
+latest and downloads compatible updates by default. Set `"auto_update": false` for notices only.
+Use `"update_notice": false` in
+`.brain/config.json` or `NEOMYELIN_UPDATE_NOTICE=off` to stop both.
 
 </details>
 
@@ -161,7 +162,12 @@ the vault, and open the vault folder in [Obsidian](https://obsidian.md) (Open fo
 <details>
 <summary>Updating to a new release</summary>
 
-Say "update" to your assistant, or run it yourself in the vault:
+Session start checks GitHub in the background, normally once a day. It installs stable updates
+within your current major version automatically and reports the result at the next session.
+Set `"auto_update": false` in `.brain/config.json` for notices only.
+
+For a major upgrade, to update immediately, or to get this feature from 1.7.0 or earlier,
+say "update" to your assistant or run this in the vault:
 
 ```sh
 python3 .brain/scripts/update.py        # macOS / Linux
