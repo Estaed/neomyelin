@@ -19,7 +19,8 @@ Claude Code and Codex (one shape for both):
     Stop               3+ edits, or 2+ prompts, and no receipt; a receipt with a learning and no
                        note; or a reply in English (`last_assistant_message`) to a prompt that was
                        not: `{"decision": "block", "reason": ...}`; `stop_hook_active` (the Stop
-                       that follows a block) always passes
+                       that follows a block) always passes. A positive background-work signal
+                       defers the entire check until an idle Stop.
 
 Antigravity (`agy`) runs Stop after every agent loop, so only a Stop with `fullyIdle` (the turn
 is over) counts as a turn. agy has no edit or prompt event this layer uses and its Stop output
@@ -29,26 +30,26 @@ the next turn; the learning reminder is queued the same way. The language check 
 prompt and the reply, which agy's events do not carry, so agy has none. The conversation id is
 the session id.
 
-State is a per-session append-only event file under .state/receipt_gate/ (parallel edits append,
-nothing is read-modified-written); it is pruned after 7 days. Any error lets the turn end.
+Session events under .state/receipt_gate/ are append-only. Claude Stops also remember a
+bounded set of expiring task hashes. State is pruned after 7 days. Any error lets the turn end.
 """
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
+import tempfile
 import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
-
-import config  # noqa: E402
-import language_gate  # noqa: E402
 
 STATE_DIR = SCRIPT_DIR / '.state' / 'receipt_gate'
 STALE_SECONDS = 7 * 24 * 3600
@@ -91,15 +92,14 @@ def history(key: str) -> tuple[Counter, float | None]:
     first = None
     try:
         lines = _events_file(key).read_text(encoding='utf-8').splitlines()
-    except OSError:
+    except FileNotFoundError:
         return counts, None
     for line in lines:
         kind, _, stamp = line.partition(' ')
+        if kind not in ('prompt', 'optout', 'edit', 'turn') or not stamp.isdecimal():
+            raise ValueError('Invalid receipt event')
         counts[kind] += 1
-        try:
-            first = min(first, float(stamp)) if first is not None else float(stamp)
-        except ValueError:
-            pass
+        first = min(first, float(stamp)) if first is not None else float(stamp)
     return counts, first
 
 
@@ -155,7 +155,7 @@ def learning_reminder(key: str, vault: Path, receipt: Path, since: float | None)
         body = receipt.read_text(encoding='utf-8-sig').split('---', 2)[2]
     except (OSError, UnicodeError, IndexError):
         return ''
-    if not learnings(body) or notes_changed(vault, since) or not _claim(STATE_DIR / f'{key}.learned'):
+    if not learnings(body) or notes_changed(vault, since) or (STATE_DIR / f'{key}.learned').exists():
         return ''
     return LEARNING.format(vault=vault.as_posix())
 
@@ -211,14 +211,16 @@ def on_prompt(payload: dict) -> None:
     else:
         return
     # Overwritten by each human prompt: the language check judges the reply to the latest one.
+    import language_gate
     (STATE_DIR / f'{key}.lang').write_text(language_gate.prompt_language(prompt), encoding='utf-8',
                                             newline='\n')
 
 
 def language_reminder(key: str, payload: dict, cfg: dict) -> str:
+    import language_gate
     try:
         verdict = (STATE_DIR / f'{key}.lang').read_text(encoding='utf-8').strip()
-    except OSError:
+    except FileNotFoundError:
         return ''
     if not language_gate.drifted(verdict, payload.get('last_assistant_message'), cfg.get('language')):
         return ''
@@ -247,7 +249,7 @@ def record_reminders(harness: str, key: str, vault: Path) -> tuple[str, str]:
         kind = 'turns' if counts['turn'] >= TURNS else ''
     else:
         kind = 'edited' if counts['edit'] >= EDITS else 'chat' if counts['prompt'] >= TURNS else ''
-    if not kind or not _claim(done):
+    if not kind:
         return '', ''
     return reminder(kind, harness, vault, session), ''
 
@@ -260,29 +262,223 @@ REWRITE_TAIL = ("Then, as your last message, write your whole answer to the user
                 "message below this hook, not the one above it.")
 
 
-def on_stop(harness: str, payload: dict) -> dict | None:
+TASK_FIELDS = (
+    'background_tasks', 'background_task_count', 'active_background_tasks', 'active_background_task_count',
+    'running_background_tasks', 'pending_background_tasks', 'background_tasks_running',
+    'background_tasks_active', 'has_active_background_tasks', 'has_running_background_tasks',
+    'has_background_tasks',
+)
+AGENT_FIELDS = (
+    'background_agent_count', 'active_background_agents', 'has_background_agents',
+    'active_subagent_count', 'active_subagents',
+)
+WORK_FIELDS = ('has_background_work', 'background_work_active')
+TRANSCRIPT_BYTES = 8 * 1024 * 1024
+TRANSCRIPT_LINES = 32768
+TASK_LIMIT = 128
+TASK_TTL = 24 * 3600
+NOTIFICATION = re.compile(r'\s*<task-notification>\s*<task-id>([^<\s]+)</task-id>')
+TERMINAL = {'completed', 'failed', 'killed', 'stopped', 'cancelled', 'canceled', 'timed_out'}
+
+
+def _notification_ids(item: dict):
+    """Only harness notifications can retire a task. A user can quote the exact same XML."""
+    origin = item.get('origin')
+    kind = origin.get('kind') if isinstance(origin, dict) else origin
+    if kind == 'human':
+        return
+    if item.get('type') == 'queue-operation' and item.get('operation') == 'enqueue':
+        content = item.get('content')
+    elif item.get('isMeta') is True or item.get('type') == 'system' or kind == 'task-notification':
+        message = item.get('message')
+        content = message.get('content') if isinstance(message, dict) else item.get('content')
+    else:
+        return
+    for block in content if isinstance(content, list) else [content]:
+        if isinstance(block, dict) and block.get('type') == 'text':
+            block = block.get('text')
+        if not isinstance(block, str) or not block.rstrip().endswith('</task-notification>'):
+            continue
+        match = NOTIFICATION.match(block)
+        status = re.search(r'<status>([^<]*)</status>', block)
+        if match and (not status or status[1].strip() in TERMINAL):
+            yield match[1]
+
+
+def _session_tail(filename: object, session_id: str):
+    if not isinstance(filename, str) or filename.replace('\\', '/').startswith('//'):
+        return
+    path = Path(filename)
+    try:
+        if not path.is_absolute() or path.suffix != '.jsonl' or path.is_symlink() or not path.is_file():
+            return
+        with path.open('rb') as handle:
+            start = max(0, handle.seek(0, os.SEEK_END) - TRANSCRIPT_BYTES)
+            handle.seek(start)
+            tail = handle.read(TRANSCRIPT_BYTES)
+    except (OSError, ValueError):
+        return
+    if start:
+        tail = tail.partition(b'\n')[2]  # discard an incomplete first record
+    for line in tail.rstrip(b'\n').rsplit(b'\n', TRANSCRIPT_LINES)[-TRANSCRIPT_LINES:]:
+        # Most rows are conversation or tool output. Only structured evidence below counts.
+        if b'"toolUseResult"' not in line and b'task-notification' not in line:
+            continue
+        try:
+            item = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if (not isinstance(item, dict) or item.get('isSidechain')
+                or item.get('sessionId', path.stem) != session_id):
+            continue
+        yield item
+
+
+def _read_tasks(path: Path, now: int) -> dict[str, int]:
+    try:
+        if not path.is_file() or path.is_symlink():
+            return {}
+        with path.open('rb') as handle:
+            saved = json.loads(handle.read(16384))
+        if isinstance(saved, dict) and len(saved) <= TASK_LIMIT:
+            return {key: expiry for key, expiry in saved.items()
+                    if re.fullmatch('(?:agent:)?[0-9a-f]{64}', key) and type(expiry) is int
+                    and 0 <= expiry <= now + TASK_TTL}
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def _write_tasks(path: Path, tasks: dict[str, int]) -> None:
+    if not tasks:
+        path.unlink(missing_ok=True)
+        return
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(dir=STATE_DIR, delete=False)
+    try:
+        with handle:
+            handle.write(json.dumps(tasks).encode('ascii'))
+        os.replace(handle.name, path)
+    finally:
+        Path(handle.name).unlink(missing_ok=True)
+
+
+def _claude_busy(filename: object, session_id: str, tasks_idle: bool, agents_idle: bool) -> bool:
+    """Remember known launches beyond the tail. Re-reading a launch never extends its life."""
+    def idle(key: str) -> bool:
+        return agents_idle if key.startswith('agent:') else tasks_idle
+
+    def finish(task_id: str) -> None:
+        # A notification carries a task ID without a kind. Older caches used bare hashes for both.
+        hashed = digest(task_id)
+        tasks.pop(hashed, None)
+        tasks.pop('agent:' + hashed, None)
+
+    path = STATE_DIR / f'{digest(session_id)}.busy'
+    now = int(time.time())
+    saved = _read_tasks(path, now)
+    tasks = {key: 0 if idle(key) else expiry for key, expiry in saved.items()
+             if expiry > now or not filename}
+    for item in _session_tail(filename, session_id):
+        result = item.get('toolUseResult')
+        if isinstance(result, dict):
+            launch = result.get('backgroundTaskId')
+            agent = not launch and result.get('status') == 'async_launched'
+            if agent:
+                launch = result.get('agentId')
+            if isinstance(launch, str) and launch.strip():
+                hashed = digest(launch)
+                key = 'agent:' + hashed if agent else hashed
+                if agent:
+                    tasks.pop(hashed, None)
+                started = now
+                try:
+                    started = min(now, int(datetime.fromisoformat(item['timestamp']).timestamp()))
+                except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                    pass
+                # Zero prevents a still-visible, explicitly retired launch from being replayed.
+                tasks[key] = 0 if idle(key) else saved.get(key, saved.get(hashed, started + TASK_TTL))
+            # TaskOutput carries a structured task even if the notification is missing.
+            task = result.get('task', result)
+            if (isinstance(task, dict) and isinstance(task.get('status'), str)
+                    and task['status'] in TERMINAL):
+                finished = (task.get('task_id') or task.get('taskId') or task.get('id')
+                            or task.get('agentId') or launch)
+                if isinstance(finished, str):
+                    finish(finished)
+        for finished in _notification_ids(item):
+            finish(finished)
+    if len(tasks) > TASK_LIMIT:
+        tasks = dict(sorted(tasks.items(), key=lambda pair: pair[1])[-TASK_LIMIT:])
+    if tasks != saved:
+        _write_tasks(path, tasks)
+    return any(expiry > now for expiry in tasks.values())
+
+
+def _work_signal(payload: dict, fields: tuple[str, ...]) -> bool | None:
+    explicit = None
+    for field in fields:
+        first, *rest = field.split('_')
+        for key in (field, first + ''.join(word.title() for word in rest)):
+            value = payload.get(key)
+            if isinstance(value, int) and value >= 0:  # includes booleans, excludes strings and containers
+                explicit = bool(explicit or value)
+    return explicit
+
+
+def _busy(harness: str, payload: dict, session_id: str) -> bool:
+    tasks = _work_signal(payload, TASK_FIELDS)
+    agents = _work_signal(payload, AGENT_FIELDS)
+    work = _work_signal(payload, WORK_FIELDS)
+    explicit = bool(tasks or agents or work)
+    if harness == 'claude':
+        # A zero count can only retire the kind of work it describes. Positive signals win.
+        idle = work is False and not explicit
+        pending = _claude_busy(payload.get('transcript_path'), session_id,
+                               tasks_idle=idle or tasks is False, agents_idle=idle or agents is False)
+        return explicit or pending
+    return explicit
+
+
+def on_stop(harness: str, payload: dict, *, emit: bool = False) -> dict | None:
     """The Stop answer for Claude and Codex; agy's reminders are queued (see agy_reminder)."""
     if payload.get('stop_hook_active') is True:
         return None
     if harness == 'agy' and payload.get('fullyIdle') is not True:
         return None
     session_id = _session_id(harness, payload)
-    if not session_id:
+    if not session_id or _busy(harness, payload, session_id):
         return None
+    import config
     key = digest(session_id)
     _cleanup()
     if harness == 'agy':
         record(key, 'turn')
     cfg = config.load()
+    language = '' if harness == 'agy' else language_reminder(key, payload, cfg)
     receipt_text, learning_text = record_reminders(harness, key, config.vault_path(cfg))
-    if harness == 'agy':
-        # Apart, because a receipt that arrives before the next turn cancels only its reminder.
-        for suffix, text in (('pending', receipt_text), ('learning', learning_text)):
+    text = receipt_text or learning_text
+    marker = STATE_DIR / (key + ('.done' if receipt_text else '.learned'))
+    # Claim only after every check succeeded. Release only our own claim if delivery fails.
+    if text and not _claim(marker):
+        text = ''
+    try:
+        if harness == 'agy':
             if text:
+                suffix = 'pending' if receipt_text else 'learning'
                 (STATE_DIR / f'{key}.{suffix}').write_text(text, encoding='utf-8', newline='\n')
-        return None
-    texts = [text for text in (language_reminder(key, payload, cfg), receipt_text, learning_text) if text]
-    return {'decision': 'block', 'reason': '\n\n'.join(texts + [REWRITE_TAIL])} if texts else None
+            return None
+        if not language and not text:
+            return None
+        reason = '\n\n'.join(filter(None, (language, text, REWRITE_TAIL)))
+        answer = {'decision': 'block', 'reason': reason}
+        if emit:
+            print(json.dumps(answer, ensure_ascii=False), flush=True)
+        return answer
+    except (Exception, SystemExit):
+        if text:
+            marker.unlink(missing_ok=True)
+        raise
 
 
 def _take(path: Path) -> str:
@@ -296,6 +492,7 @@ def _take(path: Path) -> str:
 
 def agy_reminder(conversation_id: object) -> str:
     """The queued agy reminders for this conversation, once; '' when there is none."""
+    import config
     if not isinstance(conversation_id, str) or not conversation_id:
         return ''
     key = digest(conversation_id)
@@ -308,7 +505,7 @@ def agy_reminder(conversation_id: object) -> str:
     return '\n\n'.join(part for part in (text, _take(STATE_DIR / f'{key}.learning')) if part)
 
 
-def respond(harness: str, event: str, raw: str) -> dict | None:
+def respond(harness: str, event: str, raw: str, *, emit: bool = False) -> dict | None:
     try:
         payload = json.loads(raw) if raw.strip() else {}
     except ValueError:
@@ -316,7 +513,7 @@ def respond(harness: str, event: str, raw: str) -> dict | None:
     if not isinstance(payload, dict):
         return None
     if event == 'Stop':
-        return on_stop(harness, payload)
+        return on_stop(harness, payload, emit=emit)
     if harness != 'agy':
         (on_prompt if event == 'UserPromptSubmit' else on_edit)(payload)
     return None
@@ -330,20 +527,25 @@ class _Parser(argparse.ArgumentParser):
 
 
 def main(argv: list[str] | None = None) -> int:
-    config.force_utf8()
     parser = _Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--harness', choices=HARNESSES, required=True)
     parser.add_argument('--event', choices=EVENTS, required=True)
     args = parser.parse_args(argv)
     if os.environ.get(INVOKED_ENV):
         return 0
+    failed = False
     try:
+        import config
+        config.force_utf8()
         raw = '' if sys.stdin is None or sys.stdin.isatty() else sys.stdin.buffer.read().decode('utf-8', 'replace')
-        answer = respond(args.harness, args.event, raw)
-    except Exception:  # noqa: BLE001 - bookkeeping must never stop the session
-        return 0
-    if answer is not None:
-        sys.stdout.write(json.dumps(answer, ensure_ascii=False) + '\n')
+        respond(args.harness, args.event, raw, emit=True)
+    except (Exception, SystemExit):  # bookkeeping must never stop the session
+        failed = True
+    try:
+        import hook_health
+        hook_health.record(args.event, failed)
+    except (Exception, SystemExit):
+        pass
     return 0
 
 

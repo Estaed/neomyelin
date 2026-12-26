@@ -100,6 +100,15 @@ def check_hooks(root: Path, home: Path | None = None) -> tuple[str, str]:
     return _registration(root, home or Path.home())
 
 
+def check_hook_health(root: Path) -> tuple[str, str]:
+    try:
+        import hook_health
+        warn, detail = hook_health.evidence(root)
+    except (Exception, SystemExit):
+        return WARNING, "Cannot check hook activity. Check state permissions and rerun install.py."
+    return (WARNING if warn else OK), detail
+
+
 def _registration(root: Path, home: Path) -> tuple[str, str]:
     import render_hooks
     cfg = config.load(root / ".brain" / "config.json")
@@ -547,6 +556,7 @@ def check_skills(root: Path, home: Path | None = None) -> tuple[str, str]:
 def run_checks(root: Path, now: dt.datetime | None = None, home: Path | None = None) -> list[Check]:
     return [
         _safe("Hooks", lambda: check_hooks(root, home)),
+        _safe("Hook activity", lambda: check_hook_health(root)),
         _safe("Codex hook approval", lambda: check_codex_approval(root, home)),
         _safe("Tools", lambda: check_tools(root)),
         _safe("Skills", lambda: check_skills(root, home)),
